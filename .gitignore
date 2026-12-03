@@ -1,119 +1,60 @@
-# Build output
-build/
-bin/
+# Build artifacts
+/build/
+/build*/
+/docu/
+/docs/sphinx/
 *.o
-*.so
 *.a
-*.d
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
 
-# Personal
-fix*
-*.fix
-purge*
-*.pre
-*.pre*
-cleanup*
-docs/v*
-PURGE*
-docu/
-run*
-*run.sh
-*.broken
+# Backups and binaries
+/bin/
+/history/
+*.pre_v1.3.*
+/pre_v1.3.*
 
-# CHANGEPart
-changepart.py
-CHANGETO.md
-CHANGENOW.md
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# Python
-__pycache__/
-*.pyc
-
-# Session backup files
-*.bak
-*.bak2
-*.bak3
-*.orig
-*.rej
-
-# Build-time template fragments
-# The project uses plain Makefile + CMake; no configure step
-# generates these files, so they should never be tracked.
-*.in
-
-# Editor temp files
-*.tmp
-
-# CMake build directory (in-tree)
-CMakeCache.txt
-CMakeFiles/
-cmake_install.cmake
-Makefile.cmake
-
-# ASan / coverage artefacts
+# Coverage / profiling
 *.gcda
 *.gcno
 *.gcov
+*.profraw
+*.profdata
+coverage/
 
-# gold_ws build output
-demos/gold_ws/gold_ws
-demos/gold_ws/*.o
-demos/gold_ws/libolsrt.so
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Demo binaries
-demos/01_hello_actor
-demos/02_channel
-demos/03_parallel
-demos/04_timers
-demos/05_promise
-demos/06_dataflow
-demos/07_http_server
-demos/08_coroutines
-demos/09_supervisor
-demos/10_reactive
-demos/11_streams
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
 
-# Editor and session backups
+# Dump file produced by scripts/dump.sh
+/dump.txt
+/build/dump.txt
 
-# Demo binaries
-demos/08_coroutines
-demos/09_supervisor
-demos/10_reactive
-demos/11_streams
-demos/12_semaphores
-demos/13_actor_supervisor
-demos/14_actor_channel
-demos/15_reactive_loop
-demos/16_full_stack
+# Editor / OS cruft
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
 
-# One-shot session scripts
-make_demos_12_16.py
-fix_*.py
-patch_*.py
-*.crdownload
-test_v133_fixes
+# Scripts
+/scripts/
+changepart.py
 
-# Benchmark build artifacts
-demos/bench/olsrt/[0-9]*
-demos/bench/libuv/[0-9]*
-!*.c
-
-# v1.3.4.1 artifacts
-demos/17_oroutines
-test_oroutines
-
-# Local version archives (use git tags instead)
-history/
-
-# One-off patch scripts (not part of the project)
-v1.3.*-*.py
-
-# One-off patch scripts (not part of the project)
-v1.3.*-*.py
+# Old Documentations
+/docs/*_CHANGES.md
+/docs/*_PATCH.md
+/docs/*_README.md
+/docs/*-LIMITATIONS.md
