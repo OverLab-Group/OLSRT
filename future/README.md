@@ -1,57 +1,41 @@
-# Future Modules — Design Placeholders
+# `future/` — aspirational designs, NOT shipped code
 
-**This directory contains design placeholders for modules planned in
-later OLSRT releases. None of the code here compiles into the library.**
+Everything under this directory is **a sketch of where OLSRT could
+go**, not a description of what OLSRT is today.
 
-## Why this directory exists
+**None of this code is built, installed, linked, or exercised by
+`ci/`.** It exists to capture design intent for future work.
 
-OLSRT's [`ROADMAP.md`](../ROADMAP.md) describes a long-term vision that
-includes a compiler, network protocol stack, virtualization primitives,
-and utility modules. The files in this directory are **stubs** that
-document the intended API surface for those modules, so that:
+Concretely:
 
-1. Contributors can see *where* future work will live.
-2. The directory layout matches the roadmap.
-3. The main `src/` and `includes/` trees contain only **real, tested,
-   working code**.
+- `future/cli/compiler/` sketches a multi-language transpiler
+  (C, C++, Rust, Go, Java, JS, Python, Ruby, PHP, Julia, Mojo, ...).
+  Only the naming convention and one file per language exist; there
+  is no working compiler.
+- `future/network/` sketches headers for ~70 network protocols
+  (BGP, OSPF, MPLS, QUIC, WebRTC, gRPC, ...). The headers are
+  placeholders; `future/network/src/` contains empty stubs.
+- `future/utils/` sketches utilities (AI, board, GPU, security,
+  ...). None of them are implemented.
+- `future/virtualization/` sketches platform abstractions
+  (desktop, phone, IoT, server, human). None of them are
+  implemented.
+- `future/olsrt_placeholder.c` is a placeholder to keep the
+  directory tracked.
 
-## What is real vs. placeholder
+If you are looking for the **shipped** runtime, see
+`src/code/streams/` and `includes/code/streams/`. If you are looking
+for the **shipped** networking layer, see `src/code/network/` and
+`includes/code/network/` (currently TCP and UDP).
 
-| Path | Status |
-|------|--------|
-| `../src/code/streams/` | Real — 22 files, all tested |
-| `../src/code/network/ol_tcp.c`, `ol_udp.c` | Real |
-| `../src/runtime/` | Real |
-| `cli/compiler/` | Placeholder — planned v8.0 (Hermes) |
-| `cli/virtualization/` | Placeholder — planned v3.0 (Nova) |
-| `cli/utils/` | Placeholder — planned v5.0 (Spark) |
-| `network/` | Placeholder — planned v2.0 (Apollo, ~66 protocols) |
-| `utils/` | Placeholder — planned v4.0 (Core) |
-| `panel/` | Placeholder — planned v3.x |
-| `olsrt_placeholder.c` | Original stub for the entry point |
+## Graduating a sketch into the real tree
 
-## How to add a new placeholder
+When a sketch here graduates to a real module, it must:
 
-1. Create the file under the appropriate `future/` subdirectory.
-2. Put a single-line comment at the top:
+1. move to `src/code/<area>/` and `includes/code/<area>/`;
+2. get a test under `tests/`;
+3. be added to the build (`CMakeLists.txt`, `demos/Makefile`, the
+   relevant `ci/` tool);
+4. be documented in `ARCHITECTURE.md`.
 
-   /* PLACEHOLDER — see ROADMAP.md section X.Y for details */
-
-3. Declare the intended public API signatures as comments or in a
-   `#if 0` block. Do **not** include compilable code.
-4. Link to the roadmap section that describes when this will be built.
-
-## How to graduate a placeholder to real code
-
-When the roadmap reaches the version that implements a placeholder:
-
-1. Move the file from `future/` back to `src/` or `includes/`.
-2. Replace the placeholder body with a real implementation.
-3. Add tests under `tests/`.
-4. Add a demo under `demos/`.
-5. Update this README's status table.
-
----
-
-*This directory is intentionally excluded from the Makefile, CMake,
-Doxyfile, and Sphinx builds. Only `src/` and `includes/` are compiled.*
+Until then, treat `future/` as documentation, not source.

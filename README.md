@@ -1,326 +1,367 @@
-![OLSRT Logo](assets/olsrt.png)
+# OLSRT — One Language, Simple Runtime
 
-# ⚡ OLSRT — OverLab Streams Runtime
+A C runtime for concurrent applications. Actors, channels, promises,
+coroutines, and a shared scheduler behind a plain C API.
 
-
-
-> **v1.3.3 released.** 46 bugs fixed. All 23 CI tools PASS.
-> See [`V1.3.3-REPORT.md`](V1.3.3-REPORT.md) for the full analysis
-> and [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for the release notes.
-[![Made with C](https://img.shields.io/badge/Made%20with-C-blue.svg)](https://en.wikipedia.org/wiki/C_(programming_language))
-[![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20BSD-8A2BE2.svg)](#build-status)
-[![License](https://img.shields.io/badge/License-Apache%202.0-black.svg)](#license)
-[![Build-System](https://img.shields.io/badge/Build-Make%20%7C%20CMake-orange.svg)](#build-olsrt-yourself)
-[![Status](https://img.shields.io/badge/Status-v1.3.2%20Production--Ready-brightgreen.svg)](#status)
-[![CI](https://img.shields.io/badge/CI-23%20tools%20%C2%B7%200%20failures-brightgreen.svg)](#ci-toolsuite)
-[![Sanitizers](https://img.shields.io/badge/Sanitizers-ASan%20%C2%B7%20UBSan%20%C2%B7%20TSan%20%C2%B7%20LSan-brightgreen.svg)](#verification)
-[![Doxygen](https://img.shields.io/badge/Doxygen-281%2F281%20documented-brightgreen.svg)](#documentation)
-[![Docs](https://img.shields.io/badge/Docs-Production--ready-brightgreen.svg)](#documentation)
-[![Contributions](https://img.shields.io/badge/Contributions-Welcome-success.svg)](#contributing)
-![GitHub Repo stars](https://img.shields.io/github/stars/OverLab-Group/OLSRT?style=social)
-![GitHub forks](https://img.shields.io/github/forks/OverLab-Group/OLSRT?style=social)
+**Version:** 1.3.5 · **License:** see [LICENSE](LICENSE) · **Status:** working runtime, not yet production-ready
 
 ---
 
-> **v1.3.2 is production-ready.** Every subsystem passes all four
-> sanitizers (ASan, UBSan, TSan, LSan), all 23 CI tools report
-> PASS, every public function is documented, builds are
-> byte-identical under `SOURCE_DATE_EPOCH`, and a complete
-> HTTP/1.1 web server with PHP-FPM integration ships in
-> `demos/gold_ws/`.
->
-> See [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for the full
-> v1.3.2 release notes and [`ROADMAP.md`](ROADMAP.md) for what
-> comes next.
+## Read this first
+
+Two facts about the current state:
+
+1. **The concurrency core is undocumented.** OLSRT exposes 16
+   concurrency models (actors, channels, promises, async/await,
+   coroutines, green threads, reactive, streams, dataflow,
+   semaphores, locks, parallel, event loop, poller, deadlines,
+   supervisor). Whether they share a single scheduler — and what its
+   interface is — is currently a `TODO` in
+   [ARCHITECTURE.md](ARCHITECTURE.md). Until that section is filled
+   in, treat the headers as the API and the `.c` files as the
+   semantics.
+
+2. **`future/` is aspirational.** It contains sketches of a
+   multi-language compiler and ~70 network protocols. None of it is
+   built or shipped. See [future/README.md](future/README.md).
+
+If you need something stable today, use `src/code/streams/` and
+`src/code/network/` — that is the real runtime.
 
 ---
 
-## 🤔 What is OLSRT?
+## Quick start
 
-**OLSRT** (**OverLab Streams Runtime**) is a **universal runtime
-engine** — designed to power **any language**. If your language can
-talk to C, it can build on OLSRT.
+```sh
+# Build the shared library
+cmake -S . -B build
+cmake --build build -j
 
-Unlike a single-purpose library, OLSRT provides a full concurrency
-substrate: actors with process isolation, an event loop with timers
-and I/O, promises and futures with continuations, channels with
-backpressure, green threads with work stealing, reactive/stream
-abstractions, supervisor trees, and a dataflow graph engine — all
-in portable C11.
+# Run the first demo
+cc -std=gnu11 \
+   -Iincludes -Iincludes/code -Iincludes/code/streams \
+   -Iincludes/code/network -Iincludes/runtime \
+   demos/01_hello_actor.c \
+   -Lbuild -lolsrt -Wl,-rpath,$PWD/build \
+   -lpthread -lrt -ldl \
+   -o /tmp/hello_actor && /tmp/hello_actor
+```
+
+On a host that ships `<numa.h>`, append `-lnuma` to the link line.
+The CI tools detect this automatically via
+`ci/_common.py:LINK_LIBS`.
+
+Or run every build check:
+
+```
+python3 ci/build_check.py -v
+```
 
 ---
 
-## 🏆 Production status
+## What's in the box
 
-| Attribute | Value |
-|-----------|-------|
-| **Current release** | **v1.3.2 (Production Ready)** |
-| **Previous stable** | v1.3.1 (Wave 1 Stabilization) |
-| **Regression tests** | 28 assertions, 0 failures |
-| **Sanitizers** | **ASan ✅ · UBSan ✅ · TSan ✅ · LSan ✅** |
-| **Doxygen coverage** | **281 / 281 public functions** |
-| **CI tools** | **23 / 23 PASS** |
-| **Build matrix** | **36 / 36 PASS** (cc · gcc · clang × gnu99–gnu23 × -O0/-O2/-Os) |
-| **Reproducible builds** | **byte-identical** |
-| **Demos** | 15 (7 baseline + 6 combined + gold_ws + variants) |
-| **Next milestone** | v1.3.3 (Dataflow Cleanup) |
-
-**OLSRT v1.3.2 is ready for production use on Linux and BSD.**
-Every subsystem has been verified against the failure modes that
-matter — memory leaks, undefined behaviour, data races, integer
-overflow, misaligned access, and concurrent ownership bugs — and
-every public function is covered by a structural and Doxygen
-build check.
+| Directory ↕▾ | Contents ↕▾ |
+|---|---|
+| −`includes/` | public headers — `olsrt.h` is the umbrella; `includes/code/streams/` is the concurrency API; `includes/code/network/` is TCP/UDP |
+| −`src/` | implementation — mirrors `includes/` |
+| −`demos/` | 17 runnable examples, one per feature (see [demos/README.md](https://demos/README.md)) |
+| −`tests/` | C test programs (see [tests/README.md](https://tests/README.md)) |
+| −`ci/` | 30+ Python checkers (see [ci/README.md](https://ci/README.md)) |
+| −`docs/` | user-facing docs site + CHANGELOG + release notes |
+| −`scripts/` | developer scripts (`scripts/dump.sh`) |
+| −`future/` | **aspirational designs, not built** (see [future/README.md](https://future/README.md)) |
+⚙
 
 ---
 
-## 🖥️ Build status
+## Documentation
 
-| Platform | Status |
-|----------|--------|
-| 🐧 **Linux x86_64** | ✅ Production-ready |
-| 🐧 **Linux aarch64** | ⚠️ asm present, untested in CI |
-| 🐚 **FreeBSD / OpenBSD** | ✅ Reported |
-| 🪟 **Windows** | 🔜 v2.0 (IOCP backend) |
-| 🍎 **macOS** | 🔜 v2.0 (kqueue native) |
-
----
-
-## 🧪 Verification
-
-Every release is verified by the `ci/` toolsuite. For v1.3.2:
-
-```
-$ python3 ci/run_all.py --keep-going
-
-23 tool(s) run, 0 failure(s)
-```
-
-Full breakdown:
-
-| Tool | Verdict |
-|------|---------|
-| `version_check` | PASS — versions agree across the tree |
-| `warnings_check` | PASS — 7 ≤ budget 10 |
-| `format_check` | PASS — clang-format clean |
-| `lint_check` | PASS — cppcheck findings reported |
-| `spelling_check` | SKIP — no spell checkers installed |
-| `license_check` | PASS — LICENSE present |
-| `secrets_check` | SKIP — no scanners installed |
-| `doxygen_check` | **PASS — 281 / 281** |
-| `header_check` | PASS — 64 / 64 self-contained |
-| `build_check` | PASS — shared library |
-| `cmake_check` | PASS — configure / build / install |
-| `install_check` | SKIP — Makefile has no install target |
-| `verify` | **PASS — ASan + TSan** |
-| `sanitizer_matrix` | **PASS — ASan + LSan + UBSan + TSan** |
-| `valgrind_check` | PASS — informational on this branch |
-| `coverage_check` | PASS — 21.7 % line coverage |
-| `static_analysis` | PASS — informational findings reported |
-| `security_scan` | SKIP — no scanners installed |
-| `fuzz_check` | SKIP — no fuzz targets yet |
-| `flaky_check` | PASS — 5 runs, no variance |
-| `commit_check` | PASS — Conventional Commits |
-| `build_matrix` | **PASS — 36 / 36** |
-| `reproducible_check` | **PASS — byte-identical** |
-
-Every tool changes its working directory to the repository root,
-detects its optional external binaries at runtime, and skips
-cleanly when a dependency is not installed. No pip packages are
-required.
+- ARCHITECTURE.md — layers, versioning, CI contract
+- ROADMAP.md — what's shipped, what's next
+- [docs/CHANGELOG.md](https://docs/CHANGELOG.md) — release history
+- [docs/releases/](https://docs/releases/) — per-release notes
+- [ci/README.md](https://ci/README.md) — CI tool catalog
+- [tests/README.md](https://tests/README.md) — test coverage and gaps
+- [future/README.md](https://future/README.md) — why `future/` exists
 
 ---
 
-## 💡 Why OLSRT?
+## Building
 
-- ⚡ **Concurrency** — Actors, Async/Await, Coroutines, Green Threads
-- 🔒 **Synchronization** — Locks, Mutexes, Semaphores, Supervisors
-- 🔄 **Reactive/Dataflow** — Streams, backpressure, operator composition
-- ⏱️ **Scheduling/I/O** — Event Loop, Poller (epoll/kqueue/select), Deadlines
-- 🌊 **Composability** — Channels, Futures, Promises, Parallel pools
-- 💥 **Made by OverLab Group** — HCR (Hot-Coding References) and
-  ORoutines (OLSRT Coroutines) are planned for v1.3.4 and v1.3.6
+### CMake (recommended)
 
-**Minimal. Hackable. Ruthless.**
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+cmake --install build --prefix /usr/local   # optional
+```
+
+### Manual
+
+```
+mkdir -p build
+cc -std=gnu11 -fPIC -shared -O2 \
+   -Iincludes -Iincludes/code -Iincludes/code/streams \
+   -Iincludes/code/network -Iincludes/runtime \
+   src/code/streams/*.c src/code/network/*.c \
+   -lpthread -lrt -ldl \
+   -o build/libolsrt.so
+```
+
+### Cross-compilation
+
+Set `CC` and `OLSRT_LINK_LIBS` to override the toolchain and link
+libraries:
+
+```
+CC=aarch64-linux-gnu-gcc \
+OLSRT_LINK_LIBS="-lpthread -lrt -ldl" \
+cmake -S . -B build-arm64
+```
+
+`OLSRT_NO_NUMA=1` forces the linker to drop `-lnuma` even on hosts
+that have `<numa.h>` — useful for static cross-builds where the
+target sysroot lacks libnuma.
 
 ---
 
-## 🛠️ Build OLSRT Yourself
-
-### Prerequisites
-
-- A C11 compiler (GCC ≥ 9 or Clang ≥ 10 recommended)
-- `make` or `cmake` ≥ 3.12
-- On Linux: `libnuma-dev` (optional — NUMA support compiles out if
-  missing)
-- `libpthread`, `librt`, `libdl` (standard)
-
-### Clone
+## Testing
 
 ```
-git clone --depth 1 https://github.com/OverLab-Group/OLSRT.git
-cd OLSRT
+# Full coverage run (needs gcov)
+python3 ci/coverage_check.py --min 0
+
+# Or compile a single test manually
+cc -std=gnu11 \
+   -Iincludes -Iincludes/code -Iincludes/code/streams \
+   -Iincludes/code/network -Iincludes/runtime \
+   tests/test_promise.c \
+   -Lbuild -lolsrt -Wl,-rpath,$PWD/build \
+   -lpthread -lrt -ldl \
+   -o /tmp/test_promise && /tmp/test_promise
 ```
-
-### Build with Make
-
-```
-make linux                       # build for Linux x86_64
-make TARGET=linux ARCH=aarch64   # cross-build for aarch64
-make clean                       # clean current target
-make help                        # show all targets
-```
-
-Output: `bin/<platform>/<arch>/libolsrt.so`.
-
-### Build with CMake
-
-```
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-cmake --build . -j
-```
-
-### Run the CI suite
-
-```
-python3 ci/run_all.py --keep-going
-```
-
-Expected: `0 failure(s)`.
 
 ---
 
-## 🎬 Demos
+## CI tools
 
-Fifteen self-contained programs. Build them all with:
+30+ self-contained checkers under `ci/`. Every tool:
 
-```
-cd demos
-make
-```
+- works from any directory (`chdir_to_root()`)
+- skips cleanly when an optional external binary is missing
+- exits 0 on success, non-zero on failure
+- accepts `-v/--verbose`
 
-### Baseline demos (01–07)
-
-| # | Binary | Shows |
-|---|--------|-------|
-| 01 | `01_hello_actor` | Actor, ask/reply, promises, automatic scheduler |
-| 02 | `02_channel` | 1,000,000 messages through a bounded channel |
-| 03 | `03_parallel` | 4-worker pool, 100 tasks |
-| 04 | `04_timers` | Event loop, one-shot + periodic timers |
-| 05 | `05_promise` | Promise states, `.then()` continuations |
-| 06 | `06_dataflow` | Graph: source → doubler → sink |
-| 07 | `07_http_server` | Minimal TCP HTTP server |
-
-### Combined demos (08–16)
-
-| # | Binary | Combines |
-|---|--------|----------|
-| 08 | `08_coroutines` | Cooperative producer / consumer |
-| 09 | `09_supervisor` | Supervision tree with restart strategies |
-| 10 | `10_reactive` | Subject + operators (map / filter / take) |
-| 11 | `11_streams` | Stream operators with backpressure |
-| 12 | `12_semaphores` | Counting semaphore across workers |
-| 13 | `13_actor_supervisor` | Actors behind a supervisor |
-| 14 | `14_actor_channel` | Channel-driven actor pipeline |
-| 15 | `15_reactive_loop` | Event loop feeding a subject |
-| 16 | `16_full_stack` | HTTP → actor → promise → channel |
-
-### Gold demo — production-shape demos
-
-| Path | Shows |
-|------|-------|
-| `gold_ws/` | Full HTTP/1.1 server with actor-per-request, TCP, promises, and PHP-FPM integration |
-
-`demos/gold_ws/` is not a toy. It is a working web server that:
-
-- listens on `0.0.0.0:8080`
-- accepts HTTP/1.1 connections
-- spawns a **dedicated actor per request** (not per connection)
-- parses the request in the actor
-- serves static files from `demos/gold_ws/public/`
-- forwards `.php` requests to PHP-FPM on `localhost:9000` over the
-  FastCGI protocol
-- returns the response and closes the connection
-
-Its bundled `index.php` renders a real landing page, so the server
-can be pointed at by a browser and *works*.
-
-Build and run:
+Quick reference:
 
 ```
-cd demos/gold_ws
-make
-./gold_ws
-
-# then browse http://localhost:8080/
+python3 ci/build_check.py          # build libolsrt.so
+python3 ci/cmake_check.py          # configure/build/install round trip
+python3 ci/coverage_check.py       # gcov line coverage
+python3 ci/doxygen_check.py        # public-API doc coverage
+python3 ci/commit_check.py         # Conventional Commits
+python3 ci/changelock_check.py     # Keep a Changelog format
 ```
 
-See `demos/gold_ws/README.md` for setup, including how to start
-PHP-FPM.
+See [ci/README.md](https://ci/README.md) for the full list.
 
 ---
 
-## 📅 Release Timeline
+## Versioning
 
-| Version | Codename | Highlights | Status |
-|---|---|---|---|
-| v0.1 | Initialize Core | First spark | ✅ |
-| v1.0 | Atom | First public release | ✅ |
-| v1.2 | Atom (stable) | Full Linux/BSD support | ✅ |
-| v1.3.0 | Atom (v1.3) | Actors, Supervisors, Coroutines | ✅ |
-| v1.3.1 | Wave 1 Stabilization | 11 fixes, 22 tests | ✅ |
-| **v1.3.2** | **Wave 2 — Production Ready** | **23/23 CI PASS · all sanitizers clean · 100 % Doxygen** | **CURRENT** |
-| v1.3.3 | Dataflow Cleanup | Edge inboxes · atomic typing · 0 warnings | 🔜 Next |
-| v1.3.4 | ORoutines | Goroutine-like API + HCR | 🔜 |
-| v1.3.5 | Supervisor 2.0 | Hierarchical supervision | 🔜 |
-| v1.3.6 | NWP MVP | Non-Waiting Paradigm integration | 🔜 |
-| v1.3.7 | Release Polish | Benchmarks, SDK, Docker | 🔜 |
-| v2.0 | Apollo | IOCP + kqueue + ~66 network protocols | 🔮 |
-| v3.0 | Nova | Virtualization support | 🔮 |
-| v4.0–v12.0 | Core → Wave | Utilities, compiler, OS support | 🔮 |
+The version lives in `includes/runtime/ol_globals.h`. Bump
+`OL_VERSION_PATCH` for fixes, `OL_VERSION_MINOR` for features,
+`OL_VERSION_MAJOR` for breaking changes. `OL_VERSION_TWEAK` is for
+hotfix rebuilds and is normally 0.
 
-See [`ROADMAP.md`](ROADMAP.md) for exhaustive details.
+`ci/_common.py:read_version()` parses these macros.
 
 ---
 
-## 📚 Documentation
+## Contributing
 
-- **API reference** — `docs/index.html` (interactive)
-- **Doxygen** — `doxygen Doxyfile` → `docu/html/`
-- **Sphinx** — `cd source && sphinx-build -b html . ../docs/sphinx`
-- **Roadmap** — [`ROADMAP.md`](ROADMAP.md)
-- **Changelog** — [`docs/CHANGELOG.md`](docs/CHANGELOG.md)
-- **Demo guide** — [`demos/README.md`](demos/README.md)
-
----
-
-## 🤝 Contributing
-
-We're not a corporate army. We're a crew of builders, breakers, and
-dreamers.
-
-Before opening a PR:
-
-1. Read [`ROADMAP.md`](ROADMAP.md) to see where the project is
-   heading.
-2. Run `python3 ci/run_all.py --keep-going` locally — every tool
-   must report `0 failure(s)`.
-3. Format code to match `.clang-format`.
-4. Update `docs/CHANGELOG.md` under an "Unreleased" section.
-5. Sign off your commits with `git commit -s`.
-
-Pull requests that break the sanitizer pass will not be merged.
+- Every commit should follow Conventional Commits
+(`feat(actor): ...`, `fix(channel): ...`). `ci/commit_check.py`
+enforces this.
+- Every release should follow Keep a Changelog.
+`ci/changelock_check.py` enforces this.
+- Stage files explicitly. Never `git add .` or `git add -A` — see
+the v1.3.5 incident in [docs/CHANGELOG.md](https://docs/CHANGELOG.md).
+- New public functions need a Doxygen block above the prototype in
+the header. `ci/doxygen_check.py` enforces this.
 
 ---
 
-## 📜 License
+## License
 
-Apache 2.0 — free to use, remix, and share.
-See [`LICENSE`](LICENSE).
+See LICENSE.
 
----
+</BDS:create_file>
 
-Current milestone: **v1.3.2 — Wave 2: Production Ready**
+<BDS:create_file fileName="ci/README.md">
+```markdown
+# `ci/` — Python CI toolsuite
 
-`By OverLab Group™`
+Every script here is an independent, self-contained checker. There is
+no master runner: pick the tools you need and run them. `verify.py`
+runs the whole suite if you want one command.
+
+## Contract
+
+All tools share `_common.py`:
+
+| Helper | Purpose |
+|---|---|
+| `chdir_to_root()` | switch CWD to the repo root regardless of where you invoked from |
+| `has_tool(name)` | true if `name` is on PATH |
+| `which(name)` | absolute path to `name`, or None |
+| `first_available(*names)` | first executable found among `names` |
+| `run(cmd, ...)` | subprocess wrapper; returns `(rc, stdout, stderr)`, never raises |
+| `read_version()` | parse `MAJOR.MINOR.PATCH` from `includes/runtime/ol_globals.h` |
+| `Reporter` | accumulate pass/fail/skip and print a summary |
+| `LINK_LIBS` | platform link flags (`-lpthread -lrt -ldl`, plus `-lnuma` when `<numa.h>` is present) |
+| `DEFAULT_INCLUDES` | the standard `-I` set every C compile uses |
+
+`LINK_LIBS` is computed at import time:
+
+- `OLSRT_LINK_LIBS="-lpthread -lrt -ldl"` overrides the whole list
+- `OLSRT_NO_NUMA=1` forces `-lnuma` off even when `<numa.h>` exists
+
+That means cross-builds and minimal containers no longer fail with
+`cannot find -lnuma`.
+
+## Conventions
+
+- Exit code 0 on success, non-zero on failure.
+- Every tool accepts `-v/--verbose`.
+- Tools that need an optional binary (`cmake`, `gcov`, `lizard`,
+  `doxygen`, `sphinx-build`, `valgrind`, ...) **skip cleanly** when
+  the binary is missing. A pipeline should never fail just because
+  a developer doesn't have a tool installed.
+- Tools never write outside `build/`, a tempdir, or the current
+  working tree.
+
+## Tools by category
+
+### Build & install
+
+| Tool | What it does |
+|---|---|
+| `build_check.py` | build `libolsrt.so` (and optionally `.a` + demos) with `$CC` |
+| `build_matrix.py` | matrix of compilers × C standards × optimisation levels |
+| `cmake_check.py` | `cmake configure → build → install → verify` round trip in a tempdir |
+| `install_check.py` | verify a `cmake --install` layout |
+| `reproducible_check.py` | build twice, diff the output |
+| `warnings_check.py` | build with `-Wall -Wextra -Werror` and count warnings |
+
+### Compilation
+
+| Tool | What it does |
+|---|---|
+| `include_check.py` | every `#include "..."` resolves |
+| `header_check.py` | headers are self-contained (compile standalone) |
+| `symbol_check.py` | every public prototype in a header has a definition in `src/` |
+| `version_check.py` | `ol_globals.h` and `docs/CHANGELOG.md` agree on the version |
+
+### Testing
+
+| Tool | What it does |
+|---|---|
+| `coverage_check.py` | gcov line coverage; fails below `--min` |
+| `test_ci.py` | run every `tests/test_*.c` |
+| `flaky_check.py` | run a test N times to detect flakiness |
+| `valgrind_check.py` | run the test suite under valgrind |
+| `sanitizer_matrix.py` | ASan / UBSan / TSan builds |
+
+### Static analysis
+
+| Tool | What it does |
+|---|---|
+| `complexity_check.py` | cyclomatic complexity (lizard or pmccabe) |
+| `static_analysis.py` | clang-tidy / cppcheck |
+| `security_scan.py` | clang `-fanalyzer` / scan-build |
+| `secrets_check.py` | scan tracked files for secrets |
+
+### Documentation
+
+| Tool | What it does |
+|---|---|
+| `docs_build.py` | doxygen / sphinx build |
+| `doxygen_check.py` | every public prototype has a `@brief` + `@param`/`@return` |
+| `spelling_check.py` | spell-check docs and source comments |
+
+### Meta
+
+| Tool | What it does |
+|---|---|
+| `commit_check.py` | last N commits follow Conventional Commits |
+| `changelock_check.py` | `CHANGELOG.md` follows Keep a Changelog |
+| `license_check.py` | every source file carries the license header |
+| `format_check.py` | clang-format / uncrustify |
+
+### Lint / fuzz
+
+| Tool | What it does |
+|---|---|
+| `lint_check.py` | cpplint / clang-tidy lint pass |
+| `fuzz_check.py` | quick fuzz harness on the public API |
+
+### Orchestrator
+
+| Tool | What it does |
+|---|---|
+| `verify.py` | run the whole suite, print a single summary |
+
+## Running a single tool
+
+```sh
+python3 ci/build_check.py -v
+python3 ci/coverage_check.py --min 80
+python3 ci/commit_check.py -n 20 --strict
+
+Run from anywhere: every tool calls `chdir_to_root()` on entry.
+
+## Adding a new tool
+
+1. Create `ci/my_check.py`.
+2. `from _common import Reporter, chdir_to_root, ...`
+3. Call `chdir_to_root()` in `main()`.
+4. Use `Reporter("my_check")`.
+5. Return `r.exit_code()`.
+6. Add a row to the table above.
+7. Add the tool to `verify.py` if it should run as part of the suite.
+
+</BDS:create_file>
+
+<BDS:create_file fileName="docs/README.md">
+```markdown
+# `docs/` — documentation index
+
+| Path | Contents |
+|---|---|
+| `index.html` | the rendered documentation site (open in a browser) |
+| `assets/` | JS and CSS for the site |
+| `CHANGELOG.md` | release history, Keep a Changelog format |
+| `releases/` | per-release notes (`v1.3.3.md`, `v1.3.5.md`, ...) |
+
+## Related
+
+- [../ARCHITECTURE.md](../ARCHITECTURE.md) — layers, versioning, CI contract
+- [../ROADMAP.md](../ROADMAP.md) — what's shipped, what's next
+- [../README.md](../README.md) — project entry point
+- [../ci/README.md](../ci/README.md) — CI tool catalog
+- [../tests/README.md](../tests/README.md) — test coverage and gaps
+- [../future/README.md](../future/README.md) — why `future/` exists
+
+## Conventions
+
+- Every released version gets a section in `CHANGELOG.md` and a file
+  in `releases/`. The two must agree on the version number —
+  `ci/version_check.py` cross-checks this.
+- Section headings in `CHANGELOG.md` must use one of the standard
+  Keep a Changelog names: Added, Changed, Fixed, Removed, Deprecated,
+  Security. `ci/changelock_check.py` enforces this.
+- Version headers are `## [x.y.z] - YYYY-MM-DD`. `[Unreleased]` is
+  allowed for work in progress.
+
