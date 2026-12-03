@@ -8,6 +8,7 @@ it. Keep the public surface small: `chdir_to_root`, `has_tool`,
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -88,7 +89,6 @@ def read_version():
     if not path.exists():
         return None
     text = path.read_text(encoding="utf-8")
-    import re
     major = re.search(r"#define\s+OL_VERSION_MAJOR\s+(\d+)", text)
     minor = re.search(r"#define\s+OL_VERSION_MINOR\s+(\d+)", text)
     patch = re.search(r"#define\s+OL_VERSION_PATCH\s+(\d+)", text)
@@ -100,20 +100,59 @@ def read_version():
         return "%s.%s" % (base, tweak.group(1))
     return base
 
-
 # ---------------------------------------------------------------------
 # Platform link flags
 # ---------------------------------------------------------------------
 
-# The OLSRT shared library references libnuma on any Linux host that
-# ships <numa.h>. Every tool that links the library must pass -lnuma
-# or the link step fails with "undefined reference to numa_available".
-# Keeping the list here means a single edit covers all callers.
-LINK_LIBS = ["-lpthread", "-lrt", "-ldl", "-lnuma"]
+# libnuma is optional. On hosts that ship <numa.h> the OLSRT runtime
+# references numa_available() and friends, so every tool that links
+# the library must pass -lnuma or the link fails with
+# "undefined reference to numa_available". On hosts without the
+# header (macOS, BSD, minimal containers) -lnuma would fail at link
+# time with "cannot find -lnuma", so we detect the header instead of
+# hard-coding the flag.
+#
+# Override either way with OLSRT_LINK_LIBS (space-separated, e.g.
+#   OLSRT_LINK_LIBS="-lpthread -lrt -ldl"
+# ), or force-disable numa detection with OLSRT_NO_NUMA=1.
+
+def _numa_header_present():
+    if os.environ.get("OLSRT_NO_NUMA"):
+        return False
+    for p in ("/usr/include/numa.h",
+              "/usr/local/include/numa.h"):
+        if os.path.exists(p):
+            return True
+    return False
+
+def _detect_link_libs():
+    override = os.environ.get("OLSRT_LINK_LIBS")
+    if override:
+        return override.split()
+    libs = ["-lpthread", "-lrt", "-ldl"]
+    if _numa_header_present():
+        libs.append("-lnuma")
+    return libs
+
+LINK_LIBS = _detect_link_libs()
 
 # Space-separated form for callers that build a shell-style command.
 LINK_LIBS_STR = " ".join(LINK_LIBS)
 
+# ---------------------------------------------------------------------
+# Standard include paths
+# ---------------------------------------------------------------------
+
+# Every build tool that compiles C sources from this repo uses the
+# same -I set. Keep it here so a new include directory is a one-line
+# change instead of a sweep across ci/*.py.
+DEFAULT_INCLUDES = [
+    "includes",
+    "includes/code",
+    "includes/code/network",
+    "includes/code/streams",
+    "includes/runtime",
+]
 
 # ---------------------------------------------------------------------
 # Reporter

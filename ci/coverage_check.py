@@ -16,10 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (Reporter, chdir_to_root, has_tool,
-                     run, LINK_LIBS)
-
-INCLUDES = ["includes", "includes/code", "includes/code/streams",
-            "includes/runtime"]
+                     run, LINK_LIBS, DEFAULT_INCLUDES as INCLUDES)
 
 def build_with_coverage(tmp, cc, lib_sources):
     objs = []
@@ -90,14 +87,9 @@ def main(argv=None):
         hit_lines = 0
         for src in lib_sources:
             base = Path(src).stem
-            gcda_dir = tmp
-            # gcov writes .gcov next to the object.
-            for gcda in Path(tmp).glob(base + ".gcno"):
-                pass
-            # Invoke gcov on the object.
             obj = os.path.join(tmp, base + ".o")
             rc, out, err = run(["gcov", "-o", tmp, obj])
-            for gcov_file in Path(".").glob(base + ".c.gcov"):
+            for gcov_file in Path(".").glob(base + "*.gcov"):
                 for ln in gcov_file.read_text().splitlines():
                     parts = ln.split(":", 2)
                     if len(parts) < 3:

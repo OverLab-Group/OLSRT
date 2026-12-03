@@ -6,8 +6,8 @@ and optimisation levels.
 Detected compilers: gcc, clang, tcc (each via the usual name; cc is
 always tried).
 
-Standards: c99, c11, c17, c23 (the latter only when the compiler
-supports it; failures are recorded as skips).
+Standards: gnu99, gnu11, gnu17, gnu23 (the latter only when the
+compiler supports it; failures are recorded as skips).
 
 Optimisation levels: -O0, -O2, -Os.
 
@@ -23,10 +23,8 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Reporter, chdir_to_root, has_tool, run
-
-INCLUDES = ["includes", "includes/code", "includes/code/streams",
-            "includes/runtime"]
+from _common import (Reporter, chdir_to_root, has_tool, run,
+                     DEFAULT_INCLUDES as INCLUDES)
 
 COMPILERS = ["cc", "gcc", "clang", "tcc"]
 # The OLSRT codebase uses GNU extensions (nanosleep,
@@ -36,6 +34,22 @@ COMPILERS = ["cc", "gcc", "clang", "tcc"]
 # CMake both use gnu11, so the matrix tests the gnu variants.
 STANDARDS = ["gnu99", "gnu11", "gnu17", "gnu23"]
 OPT_LEVELS = ["-O0", "-O2", "-Os"]
+
+def supports_std(cc, std):
+    """True if the compiler accepts -std=<std> on an empty TU."""
+    with tempfile.NamedTemporaryFile(
+            suffix=".c", mode="w", delete=False) as f:
+        f.write("int main(void){return 0;}\n")
+        src = f.name
+    try:
+        rc, _, _ = run([cc, "-std=" + std, "-fsyntax-only", src],
+                       timeout=10)
+        return rc == 0
+    finally:
+        try:
+            os.unlink(src)
+        except OSError:
+            pass
 
 def main(argv=None):
     chdir_to_root()
@@ -64,11 +78,15 @@ def main(argv=None):
 
     for cc in compilers:
         for std in standards:
+            if not supports_std(cc, std):
+                r.skip("%s / %s (unsupported)" % (cc, std))
+                continue
             for opt in OPT_LEVELS:
                 label = "%s / %s / %s" % (cc, std, opt)
                 with tempfile.TemporaryDirectory(
                         prefix="olsrt_bm_") as tmp:
                     failed = False
+                    last_out = ""
                     for src in sources:
                         obj = os.path.join(tmp, Path(src).stem + ".o")
                         cmd = [cc, "-std=" + std, opt, "-fPIC",
@@ -79,16 +97,12 @@ def main(argv=None):
                         rc, out, err = run(cmd, timeout=60)
                         if rc != 0:
                             failed = True
+                            last_out = out + err
                             break
                     if failed:
-                        # tcc does not support c99/gnu extension
-                        # suffixes cleanly; skip rather than fail.
-                        if cc == "tcc" or std == "c23":
-                            r.skip(label)
-                        else:
-                            r.fail(label)
-                            if args.verbose:
-                                print(out + err)
+                        r.fail(label)
+                        if args.verbose:
+                            print(last_out)
                     else:
                         r.ok(label)
 

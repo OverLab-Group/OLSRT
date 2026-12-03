@@ -13,10 +13,8 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Reporter, chdir_to_root, has_tool, run
-
-INCLUDES = ["includes", "includes/code", "includes/code/streams",
-            "includes/runtime"]
+from _common import (Reporter, chdir_to_root, has_tool, run,
+                     LINK_LIBS, DEFAULT_INCLUDES as INCLUDES)
 
 def main(argv=None):
     chdir_to_root()
@@ -49,7 +47,7 @@ def main(argv=None):
                "-O2", "-Wall", "-Wextra"]
         cmd += ["-I" + i for i in INCLUDES]
         cmd += sources
-        cmd += ["-o", shared, "-lpthread", "-lrt", "-ldl"]
+        cmd += ["-o", shared] + LINK_LIBS
         rc, out, err = run(cmd)
         if rc != 0:
             r.fail("shared library")
@@ -85,6 +83,8 @@ def main(argv=None):
     if args.demos:
         if not Path("demos/Makefile").exists():
             r.skip("demos", "no demos/Makefile")
+        elif not has_tool("make"):
+            r.skip("demos", "make not installed")
         else:
             rc, out, err = run(["make", "-C", "demos", "clean"])
             rc, out, err = run(["make", "-C", "demos"])
