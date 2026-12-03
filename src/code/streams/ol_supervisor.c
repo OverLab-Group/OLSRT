@@ -53,7 +53,8 @@ typedef struct child_info {
     uint32_t id;           /**< Child ID */
     ol_process_t* process; /**< Child process */
     ol_child_spec_t spec;  /**< Child specification */
-    struct ol_supervisor* supervisor; /**< v1.3.5: back-pointer for exit signal */
+    struct ol_supervisor*
+        supervisor; /**< v1.3.5: back-pointer for exit signal */
 
     /* State tracking.
      * v1.3.3 P2-20: these fields are written by the child's own
@@ -189,7 +190,7 @@ static child_info_t* supervisor_create_child_info(const ol_child_spec_t* spec,
 
     child->id = child_id;
     child->spec = *spec;
-    child->supervisor = NULL;  /* set by supervisor_create_child_process */
+    child->supervisor = NULL; /* set by supervisor_create_child_process */
     child->state = CHILD_STATE_INIT;
     child->exit_status = 0;
     child->restart_count = 0;

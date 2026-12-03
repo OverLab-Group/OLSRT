@@ -35,24 +35,24 @@ struct oroutine {
 
     /* channel handoff state (single-thread; no locks) */
     struct or_chan* wait_chan;
-    void* wait_buf;      /* recv: output buffer (caller's); send: heap copy */
-    int   wait_result;   /* 0 success, -1 closed-send, 1 closed-recv */
+    void* wait_buf;  /* recv: output buffer (caller's); send: heap copy */
+    int wait_result; /* 0 success, -1 closed-send, 1 closed-recv */
 };
 
 struct or_chan {
-    size_t   elem_size;
-    size_t   capacity;
-    char*    buffer;
-    size_t   head, tail, len;
-    int      closed;
+    size_t elem_size;
+    size_t capacity;
+    char* buffer;
+    size_t head, tail, len;
+    int closed;
 
     oroutine_t** senders;
-    size_t       n_senders;
-    size_t       cap_senders;
+    size_t n_senders;
+    size_t cap_senders;
 
     oroutine_t** receivers;
-    size_t       n_receivers;
-    size_t       cap_receivers;
+    size_t n_receivers;
+    size_t cap_receivers;
 
     uint64_t total_sent;
     uint64_t total_recv;
@@ -69,7 +69,8 @@ static void waitq_push(oroutine_t*** q, size_t* n, size_t* cap, oroutine_t* r) {
     if (*n >= *cap) {
         size_t newcap = *cap ? *cap * 2 : 8;
         oroutine_t** nq = realloc(*q, newcap * sizeof(oroutine_t*));
-        if (!nq) return;
+        if (!nq)
+            return;
         *q = nq;
         *cap = newcap;
     }
@@ -77,7 +78,8 @@ static void waitq_push(oroutine_t*** q, size_t* n, size_t* cap, oroutine_t* r) {
 }
 
 static oroutine_t* waitq_pop(oroutine_t** q, size_t* n) {
-    if (*n == 0) return NULL;
+    if (*n == 0)
+        return NULL;
     oroutine_t* r = q[0];
     memmove(&q[0], &q[1], (*n - 1) * sizeof(oroutine_t*));
     (*n)--;
@@ -93,13 +95,18 @@ static void or_trampoline(void* arg) {
 /* ==================== Lifecycle ==================== */
 
 oroutine_t* or_go(or_fn fn, void* arg) {
-    if (!fn) return NULL;
+    if (!fn)
+        return NULL;
     oroutine_t* r = calloc(1, sizeof(oroutine_t));
-    if (!r) return NULL;
+    if (!r)
+        return NULL;
     r->fn = fn;
     r->arg = arg;
     r->gt = ol_gt_spawn(or_trampoline, r, 0);
-    if (!r->gt) { free(r); return NULL; }
+    if (!r->gt) {
+        free(r);
+        return NULL;
+    }
     /* ol_gt_spawn creates a LAZY thread. ol_gt_resume materializes
      * the stack/context, sets READY, and enqueues it. */
     if (ol_gt_resume(r->gt) != 0) {
@@ -119,13 +126,15 @@ oroutine_t* or_self(void) {
 }
 
 int or_join(oroutine_t* r, int64_t deadline_ns) {
-    if (!r) return -1;
+    if (!r)
+        return -1;
     (void)deadline_ns;
     return ol_gt_scheduler_run() >= 0 ? 0 : -1;
 }
 
 void or_cancel(oroutine_t* r) {
-    if (!r || !r->gt) return;
+    if (!r || !r->gt)
+        return;
     ol_gt_cancel(r->gt);
 }
 
@@ -133,9 +142,11 @@ int or_run(void) {
     int total = 0;
     while (1) {
         int n = ol_gt_scheduler_run();
-        if (n < 0) return -1;
+        if (n < 0)
+            return -1;
         total += n;
-        if (n == 0) break;
+        if (n == 0)
+            break;
     }
     return total;
 }
@@ -143,13 +154,18 @@ int or_run(void) {
 /* ==================== Channels ==================== */
 
 or_chan_t* or_chan_create(size_t elem_size, size_t capacity) {
-    if (elem_size == 0 || elem_size > 65536) return NULL;
+    if (elem_size == 0 || elem_size > 65536)
+        return NULL;
     or_chan_t* c = calloc(1, sizeof(*c));
-    if (!c) return NULL;
+    if (!c)
+        return NULL;
     c->elem_size = elem_size;
-    c->capacity  = capacity;
-    c->buffer    = malloc(elem_size * (capacity ? capacity : 1));
-    if (!c->buffer) { free(c); return NULL; }
+    c->capacity = capacity;
+    c->buffer = malloc(elem_size * (capacity ? capacity : 1));
+    if (!c->buffer) {
+        free(c);
+        return NULL;
+    }
     return c;
 }
 
@@ -159,7 +175,8 @@ or_chan_t* or_chan_create(size_t elem_size, size_t capacity) {
  * frame is intact). */
 static int try_handoff_to_receiver(or_chan_t* c, const void* elem) {
     oroutine_t* recv_r = waitq_pop(c->receivers, &c->n_receivers);
-    if (!recv_r) return 0;
+    if (!recv_r)
+        return 0;
     if (!recv_r->wait_buf) {
         /* Should not happen — receiver only queues after setting
          * wait_buf. Guard for defensive robustness. */
@@ -172,8 +189,10 @@ static int try_handoff_to_receiver(or_chan_t* c, const void* elem) {
 }
 
 int or_chan_send(or_chan_t* c, const void* elem) {
-    if (!c || !elem) return -1;
-    if (c->closed) return -1;
+    if (!c || !elem)
+        return -1;
+    if (c->closed)
+        return -1;
 
     /* Direct handoff to a waiting receiver. */
     if (try_handoff_to_receiver(c, elem)) {
@@ -192,7 +211,8 @@ int or_chan_send(or_chan_t* c, const void* elem) {
         oroutine_t* recv_r = waitq_pop(c->receivers, &c->n_receivers);
         if (recv_r && recv_r->wait_buf) {
             memcpy(recv_r->wait_buf,
-                   c->buffer + c->head * c->elem_size, c->elem_size);
+                   c->buffer + c->head * c->elem_size,
+                   c->elem_size);
             c->head = (c->head + 1) % c->capacity;
             c->len--;
             recv_r->wait_result = 0;
@@ -206,14 +226,16 @@ int or_chan_send(or_chan_t* c, const void* elem) {
      * `elem` points at a local variable on the sender's stack, which
      * is invalid after the sender yields and the stack is reused. */
     oroutine_t* self = or_current();
-    if (!self || !self->gt) return -1;
+    if (!self || !self->gt)
+        return -1;
 
     void* copy = malloc(c->elem_size);
-    if (!copy) return -1;
+    if (!copy)
+        return -1;
     memcpy(copy, elem, c->elem_size);
 
-    self->wait_chan   = c;
-    self->wait_buf    = copy;
+    self->wait_chan = c;
+    self->wait_buf = copy;
     self->wait_result = 0;
     waitq_push(&c->senders, &c->n_senders, &c->cap_senders, self);
 
@@ -221,14 +243,16 @@ int or_chan_send(or_chan_t* c, const void* elem) {
 
     /* Woken: receiver copied from copy and freed it, OR channel closed
      * (or_chan_close frees it). Either way, self->wait_buf is NULL now. */
-    if (self->wait_result == 0) c->total_sent++;
+    if (self->wait_result == 0)
+        c->total_sent++;
     self->wait_chan = NULL;
     self->wait_buf = NULL;
     return self->wait_result;
 }
 
 int or_chan_recv(or_chan_t* c, void* out) {
-    if (!c || !out) return -1;
+    if (!c || !out)
+        return -1;
 
     /* Buffered data? */
     if (c->len > 0) {
@@ -241,8 +265,8 @@ int or_chan_recv(or_chan_t* c, void* out) {
          * the buffer. */
         oroutine_t* s = waitq_pop(c->senders, &c->n_senders);
         if (s && s->wait_buf) {
-            memcpy(c->buffer + c->tail * c->elem_size,
-                   s->wait_buf, c->elem_size);
+            memcpy(
+                c->buffer + c->tail * c->elem_size, s->wait_buf, c->elem_size);
             free(s->wait_buf);
             s->wait_buf = NULL;
             c->tail = (c->tail + 1) % c->capacity;
@@ -267,30 +291,34 @@ int or_chan_recv(or_chan_t* c, void* out) {
         }
     }
 
-    if (c->closed) return 1;
+    if (c->closed)
+        return 1;
 
     /* Block receiver. `out` is the caller's buffer; it stays valid
      * because the caller's stack frame is preserved across the yield
      * (the sender wakes us with a memcpy into it, then we return
      * before the caller reuses the stack). */
     oroutine_t* self = or_current();
-    if (!self || !self->gt) return -1;
+    if (!self || !self->gt)
+        return -1;
 
-    self->wait_chan   = c;
-    self->wait_buf    = out;
+    self->wait_chan = c;
+    self->wait_buf = out;
     self->wait_result = 1;
     waitq_push(&c->receivers, &c->n_receivers, &c->cap_receivers, self);
 
     ol_gt_block(self->gt);
 
-    if (self->wait_result == 0) c->total_recv++;
+    if (self->wait_result == 0)
+        c->total_recv++;
     self->wait_chan = NULL;
     self->wait_buf = NULL;
     return self->wait_result;
 }
 
 int or_chan_close(or_chan_t* c) {
-    if (!c || c->closed) return -1;
+    if (!c || c->closed)
+        return -1;
     c->closed = 1;
 
     oroutine_t* s;
@@ -313,7 +341,8 @@ int or_chan_close(or_chan_t* c) {
 }
 
 void or_chan_destroy(or_chan_t* c) {
-    if (!c) return;
+    if (!c)
+        return;
     free(c->buffer);
     free(c->senders);
     free(c->receivers);

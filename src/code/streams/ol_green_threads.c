@@ -46,39 +46,40 @@
  * the macros compile to no-ops.
  */
 #if defined(__SANITIZE_ADDRESS__)
-#  define OL_HAS_ASAN_FIBER 1
+#define OL_HAS_ASAN_FIBER 1
 #elif defined(__has_feature)
-#  if __has_feature(address_sanitizer)
-#    define OL_HAS_ASAN_FIBER 1
-#  else
-#    define OL_HAS_ASAN_FIBER 0
-#  endif
+#if __has_feature(address_sanitizer)
+#define OL_HAS_ASAN_FIBER 1
 #else
-#  define OL_HAS_ASAN_FIBER 0
+#define OL_HAS_ASAN_FIBER 0
+#endif
+#else
+#define OL_HAS_ASAN_FIBER 0
 #endif
 
 #if OL_HAS_ASAN_FIBER
 extern void __sanitizer_start_switch_fiber(void** fake_stack_save,
-                                           const void* bottom, size_t size);
+                                           const void* bottom,
+                                           size_t size);
 extern void __sanitizer_finish_switch_fiber(void* fake_stack_save,
                                             const void** bottom_old,
                                             size_t* size_old);
-#  define OL_SSF(fake, b, s) __sanitizer_start_switch_fiber((fake), (b), (s))
-#  define OL_FSF(fake, b, s) __sanitizer_finish_switch_fiber((fake), (b), (s))
-#  if defined(_WIN32)
-static __declspec(thread) void*  g_driver_fake_stack   = NULL;
-static __declspec(thread) void*  g_driver_stack_bottom = NULL;
-static __declspec(thread) size_t g_driver_stack_size   = 0;
-static __declspec(thread) int    g_driver_stack_known  = 0;
-#  else
-static __thread void*  g_driver_fake_stack   = NULL;
-static __thread void*  g_driver_stack_bottom = NULL;
-static __thread size_t g_driver_stack_size   = 0;
-static __thread int    g_driver_stack_known  = 0;
-#  endif
+#define OL_SSF(fake, b, s) __sanitizer_start_switch_fiber((fake), (b), (s))
+#define OL_FSF(fake, b, s) __sanitizer_finish_switch_fiber((fake), (b), (s))
+#if defined(_WIN32)
+static __declspec(thread) void* g_driver_fake_stack = NULL;
+static __declspec(thread) void* g_driver_stack_bottom = NULL;
+static __declspec(thread) size_t g_driver_stack_size = 0;
+static __declspec(thread) int g_driver_stack_known = 0;
 #else
-#  define OL_SSF(fake, b, s) ((void)0)
-#  define OL_FSF(fake, b, s) ((void)0)
+static __thread void* g_driver_fake_stack = NULL;
+static __thread void* g_driver_stack_bottom = NULL;
+static __thread size_t g_driver_stack_size = 0;
+static __thread int g_driver_stack_known = 0;
+#endif
+#else
+#define OL_SSF(fake, b, s) ((void)0)
+#define OL_FSF(fake, b, s) ((void)0)
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -274,18 +275,16 @@ static atomic_int g_last_error = OL_GT_SUCCESS;
  * called by the green thread (actor behavior, test code, library
  * functions) stays instrumented where the stack model allows. */
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#  define OL_NO_SANITIZE_SWITCH \
-       __attribute__((no_sanitize_address)) \
-       __attribute__((no_sanitize_thread))
+#define OL_NO_SANITIZE_SWITCH                                                  \
+    __attribute__((no_sanitize_address)) __attribute__((no_sanitize_thread))
 #elif defined(__has_feature)
-#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-#    define OL_NO_SANITIZE_SWITCH \
-         __attribute__((no_sanitize("address", "thread")))
-#  else
-#    define OL_NO_SANITIZE_SWITCH
-#  endif
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define OL_NO_SANITIZE_SWITCH __attribute__((no_sanitize("address", "thread")))
 #else
-#  define OL_NO_SANITIZE_SWITCH
+#define OL_NO_SANITIZE_SWITCH
+#endif
+#else
+#define OL_NO_SANITIZE_SWITCH
 #endif
 
 static OL_GT_LOCAL uintptr_t g_gt_driver_ctx[64];
@@ -295,8 +294,8 @@ static OL_GT_LOCAL uintptr_t g_gt_driver_ctx[64];
  * across the yield. TLS is addressed via %fs:offset, which the
  * kernel preserves per-thread across setjmp/longjmp/context switch.
  * Every read goes to memory, so no stale register can appear. */
-static OL_GT_LOCAL volatile int      g_sched_completed = 0;
-static OL_GT_LOCAL ol_gt_t* g_sched_last      = NULL;
+static OL_GT_LOCAL volatile int g_sched_completed = 0;
+static OL_GT_LOCAL ol_gt_t* g_sched_last = NULL;
 
 
 /* v1.3.4 fix: current green thread, stored in TLS so that both
@@ -481,7 +480,7 @@ static OL_FORCE_INLINE void ol_ctx_restore_x86_64(const ol_ctx_x86_64_t* ctx) {
         :
         : "r"(ctx)
         : "rax", "r10", "memory", "cc");
-        /* v1.3.4.1: callee-saved not in clobber (Boost.Context). */
+    /* v1.3.4.1: callee-saved not in clobber (Boost.Context). */
 
     __builtin_unreachable();
 }
@@ -495,74 +494,70 @@ static OL_FORCE_INLINE void ol_ctx_restore_x86_64(const ol_ctx_x86_64_t* ctx) {
 /* New-thread entry point. Reads arg and fn from the stack that
  * ol_ctx_make_x86_64 prepared, calls fn(arg) with SysV-aligned stack.
  * fn is ol_gt_trampoline; arg is the ol_gt_t*. */
-__asm__(
-    ".text\n\t"
-    ".globl ol_gt_trampoline_asm\n\t"
-    ".hidden ol_gt_trampoline_asm\n\t"
-    ".type ol_gt_trampoline_asm, @function\n\t"
-    "ol_gt_trampoline_asm:\n\t"
-    "    movq 0(%rsp), %rdi\n\t"
-    "    movq 8(%rsp), %rax\n\t"
-    "    call *%rax\n\t"
-    "    ud2\n\t"
-    ".size ol_gt_trampoline_asm, .-ol_gt_trampoline_asm\n\t"
-);
+__asm__(".text\n\t"
+        ".globl ol_gt_trampoline_asm\n\t"
+        ".hidden ol_gt_trampoline_asm\n\t"
+        ".type ol_gt_trampoline_asm, @function\n\t"
+        "ol_gt_trampoline_asm:\n\t"
+        "    movq 0(%rsp), %rdi\n\t"
+        "    movq 8(%rsp), %rax\n\t"
+        "    call *%rax\n\t"
+        "    ud2\n\t"
+        ".size ol_gt_trampoline_asm, .-ol_gt_trampoline_asm\n\t");
 extern void ol_gt_trampoline_asm(void);
 
 /* Cooperative yield. Saves the caller's callee-saved state into rdi,
  * restores rsi (the driver), and jumps to the driver's rip. When the
  * driver later restores rdi, control returns to the asm "resume"
  * label, which just `ret`s. */
-__asm__(
-    ".text\n\t"
-    ".globl ol_yield_impl\n\t"
-    ".hidden ol_yield_impl\n\t"
-    ".type ol_yield_impl, @function\n\t"
-    "ol_yield_impl:\n\t"
-    "    movq %rbx,   0(%rdi)\n\t"
-    "    movq %rbp,   8(%rdi)\n\t"
-    "    movq %r12,  16(%rdi)\n\t"
-    "    movq %r13,  24(%rdi)\n\t"
-    "    movq %r14,  32(%rdi)\n\t"
-    "    movq %r15,  40(%rdi)\n\t"
-    "    movq %rsp,  48(%rdi)\n\t"
-    "    leaq .Lol_yield_resume(%rip), %rax\n\t"
-    "    movq %rax,  56(%rdi)\n\t"
-    "    stmxcsr 64(%rdi)\n\t"
-    "    movdqu %xmm6,  72(%rdi)\n\t"
-    "    movdqu %xmm7,  88(%rdi)\n\t"
-    "    movdqu %xmm8, 104(%rdi)\n\t"
-    "    movdqu %xmm9, 120(%rdi)\n\t"
-    "    movdqu %xmm10, 136(%rdi)\n\t"
-    "    movdqu %xmm11, 152(%rdi)\n\t"
-    "    movdqu %xmm12, 168(%rdi)\n\t"
-    "    movdqu %xmm13, 184(%rdi)\n\t"
-    "    movdqu %xmm14, 200(%rdi)\n\t"
-    "    movdqu %xmm15, 216(%rdi)\n\t"
-    "    movdqu 216(%rsi), %xmm15\n\t"
-    "    movdqu 200(%rsi), %xmm14\n\t"
-    "    movdqu 184(%rsi), %xmm13\n\t"
-    "    movdqu 168(%rsi), %xmm12\n\t"
-    "    movdqu 152(%rsi), %xmm11\n\t"
-    "    movdqu 136(%rsi), %xmm10\n\t"
-    "    movdqu 120(%rsi), %xmm9\n\t"
-    "    movdqu 104(%rsi), %xmm8\n\t"
-    "    movdqu  88(%rsi), %xmm7\n\t"
-    "    movdqu  72(%rsi), %xmm6\n\t"
-    "    ldmxcsr 64(%rsi)\n\t"
-    "    movq 56(%rsi), %rax\n\t"
-    "    movq 48(%rsi), %rsp\n\t"
-    "    movq 40(%rsi), %r15\n\t"
-    "    movq 32(%rsi), %r14\n\t"
-    "    movq 24(%rsi), %r13\n\t"
-    "    movq 16(%rsi), %r12\n\t"
-    "    movq  8(%rsi), %rbp\n\t"
-    "    movq  0(%rsi), %rbx\n\t"
-    "    jmp *%rax\n\t"
-    ".Lol_yield_resume:\n\t"
-    "    ret\n\t"
-    ".size ol_yield_impl, .-ol_yield_impl\n\t"
-);
+__asm__(".text\n\t"
+        ".globl ol_yield_impl\n\t"
+        ".hidden ol_yield_impl\n\t"
+        ".type ol_yield_impl, @function\n\t"
+        "ol_yield_impl:\n\t"
+        "    movq %rbx,   0(%rdi)\n\t"
+        "    movq %rbp,   8(%rdi)\n\t"
+        "    movq %r12,  16(%rdi)\n\t"
+        "    movq %r13,  24(%rdi)\n\t"
+        "    movq %r14,  32(%rdi)\n\t"
+        "    movq %r15,  40(%rdi)\n\t"
+        "    movq %rsp,  48(%rdi)\n\t"
+        "    leaq .Lol_yield_resume(%rip), %rax\n\t"
+        "    movq %rax,  56(%rdi)\n\t"
+        "    stmxcsr 64(%rdi)\n\t"
+        "    movdqu %xmm6,  72(%rdi)\n\t"
+        "    movdqu %xmm7,  88(%rdi)\n\t"
+        "    movdqu %xmm8, 104(%rdi)\n\t"
+        "    movdqu %xmm9, 120(%rdi)\n\t"
+        "    movdqu %xmm10, 136(%rdi)\n\t"
+        "    movdqu %xmm11, 152(%rdi)\n\t"
+        "    movdqu %xmm12, 168(%rdi)\n\t"
+        "    movdqu %xmm13, 184(%rdi)\n\t"
+        "    movdqu %xmm14, 200(%rdi)\n\t"
+        "    movdqu %xmm15, 216(%rdi)\n\t"
+        "    movdqu 216(%rsi), %xmm15\n\t"
+        "    movdqu 200(%rsi), %xmm14\n\t"
+        "    movdqu 184(%rsi), %xmm13\n\t"
+        "    movdqu 168(%rsi), %xmm12\n\t"
+        "    movdqu 152(%rsi), %xmm11\n\t"
+        "    movdqu 136(%rsi), %xmm10\n\t"
+        "    movdqu 120(%rsi), %xmm9\n\t"
+        "    movdqu 104(%rsi), %xmm8\n\t"
+        "    movdqu  88(%rsi), %xmm7\n\t"
+        "    movdqu  72(%rsi), %xmm6\n\t"
+        "    ldmxcsr 64(%rsi)\n\t"
+        "    movq 56(%rsi), %rax\n\t"
+        "    movq 48(%rsi), %rsp\n\t"
+        "    movq 40(%rsi), %r15\n\t"
+        "    movq 32(%rsi), %r14\n\t"
+        "    movq 24(%rsi), %r13\n\t"
+        "    movq 16(%rsi), %r12\n\t"
+        "    movq  8(%rsi), %rbp\n\t"
+        "    movq  0(%rsi), %rbx\n\t"
+        "    jmp *%rax\n\t"
+        ".Lol_yield_resume:\n\t"
+        "    ret\n\t"
+        ".size ol_yield_impl, .-ol_yield_impl\n\t");
 extern void ol_yield_impl(void* save_to, void* restore_from);
 #endif /* OL_ARCH_X86_64 */
 
@@ -2078,11 +2073,10 @@ void ol_gt_yield(void) {
     ol_gt_state_t s =
         atomic_load_explicit(&current->state, memory_order_acquire);
     if (s == OL_GT_STATE_DONE || s == OL_GT_STATE_CANCELED) {
-        atomic_fetch_add_explicit(&g_sched_completed, 1,
-                                  memory_order_release);
+        atomic_fetch_add_explicit(&g_sched_completed, 1, memory_order_release);
     } else if (s == OL_GT_STATE_RUNNING) {
-        atomic_store_explicit(&current->state, OL_GT_STATE_READY,
-                              memory_order_release);
+        atomic_store_explicit(
+            &current->state, OL_GT_STATE_READY, memory_order_release);
         ol_work_stealing_queue_push(
             &g_thread_scheduler->queues[current->priority], current);
     }
@@ -2183,9 +2177,9 @@ void ol_gt_destroy(ol_gt_t* gt) {
     if (gt->stack_base) {
         asm volatile("" ::: "memory");
         if (g_thread_scheduler) {
-            ol_stack_pool_free(
-                &g_thread_scheduler->stack_pool,
-                gt->stack_base, gt->stack_size);
+            ol_stack_pool_free(&g_thread_scheduler->stack_pool,
+                               gt->stack_base,
+                               gt->stack_size);
         }
     }
 
@@ -2623,8 +2617,7 @@ const char* ol_gt_get_build_config(void) {
  * @see ol_gt_yield, ol_gt_resume, ol_gt_run_to_completion
  */
 OL_NO_SANITIZE_SWITCH
-__attribute__((noinline))
-int ol_gt_run_to_completion(ol_gt_t* gt) {
+__attribute__((noinline)) int ol_gt_run_to_completion(ol_gt_t* gt) {
     if (!gt) {
         atomic_store_explicit(
             &g_last_error, OL_GT_ERROR_INVALID_ARG, memory_order_relaxed);
@@ -2654,18 +2647,18 @@ int ol_gt_run_to_completion(ol_gt_t* gt) {
 /* v1.3.5: TSan uses direct-call path (no fiber hooks available
  * on this system). ASan and normal builds use the real scheduler. */
 #if defined(__SANITIZE_THREAD__)
-#  define OL_GT_USE_REAL_SCHEDULER 0
+#define OL_GT_USE_REAL_SCHEDULER 0
 #elif defined(__has_feature)
-#  if __has_feature(thread_sanitizer)
-#    define OL_GT_USE_REAL_SCHEDULER 0
-#  else
-#    define OL_GT_USE_REAL_SCHEDULER 1
-#  endif
+#if __has_feature(thread_sanitizer)
+#define OL_GT_USE_REAL_SCHEDULER 0
 #else
-#  define OL_GT_USE_REAL_SCHEDULER 1
+#define OL_GT_USE_REAL_SCHEDULER 1
+#endif
+#else
+#define OL_GT_USE_REAL_SCHEDULER 1
 #endif
 
-  #if OL_GT_USE_REAL_SCHEDULER
+#if OL_GT_USE_REAL_SCHEDULER
     /* v1.3.4: real cooperative driver loop. Active only in
      * production builds (no ASan/TSan). Under sanitizers, %rsp is
      * swapped invisibly to the runtime, which produces false
@@ -2680,10 +2673,11 @@ int ol_gt_run_to_completion(ol_gt_t* gt) {
         ol_gt_t* cur = g_gt_driver_current;
         ol_gt_state_t s =
             atomic_load_explicit(&cur->state, memory_order_acquire);
-        if (s == OL_GT_STATE_DONE || s == OL_GT_STATE_CANCELED) break;
+        if (s == OL_GT_STATE_DONE || s == OL_GT_STATE_CANCELED)
+            break;
         if (s == OL_GT_STATE_READY) {
-            atomic_store_explicit(&cur->state, OL_GT_STATE_RUNNING,
-                                  memory_order_release);
+            atomic_store_explicit(
+                &cur->state, OL_GT_STATE_RUNNING, memory_order_release);
         }
         g_thread_scheduler->current = cur;
         ol_ctx_restore(&cur->context);
@@ -2703,30 +2697,28 @@ int ol_gt_run_to_completion(ol_gt_t* gt) {
     asm volatile("" ::: "memory");
     g_gt_driver_mode = prev_mode;
     return 0;
-  #else
+#else
     /* Sanitizer build on x86_64: direct-call path.
      * No %rsp change, no sanitizer confusion.
      * Validates actor / promise / channel / supervisor / dataflow
      * logic against the same 30 test assertions. */
     (void)g_gt_driver_current;
-    atomic_store_explicit(&gt->state, OL_GT_STATE_RUNNING,
-                          memory_order_release);
+    atomic_store_explicit(
+        &gt->state, OL_GT_STATE_RUNNING, memory_order_release);
     if (gt->entry) {
         gt->entry(gt->arg);
     }
-    atomic_store_explicit(&gt->state, OL_GT_STATE_DONE,
-                          memory_order_release);
+    atomic_store_explicit(&gt->state, OL_GT_STATE_DONE, memory_order_release);
     return 0;
-  #endif
+#endif
 #else
     /* Non-x86_64 / Windows: direct-call path (v1.3.3 behaviour). */
-    atomic_store_explicit(&gt->state, OL_GT_STATE_RUNNING,
-                          memory_order_release);
+    atomic_store_explicit(
+        &gt->state, OL_GT_STATE_RUNNING, memory_order_release);
     if (gt->entry) {
         gt->entry(gt->arg);
     }
-    atomic_store_explicit(&gt->state, OL_GT_STATE_DONE,
-                          memory_order_release);
+    atomic_store_explicit(&gt->state, OL_GT_STATE_DONE, memory_order_release);
     return 0;
 #endif
 }
@@ -2888,9 +2880,8 @@ void ol_gt_dump_thread_state(const ol_gt_t* gt) {
  * driver context we saved, which is this function's own stack),
  * so their values survive the swap.
  */
-__attribute__((noinline))
-__attribute__((optimize("O1")))
-int ol_gt_scheduler_run(void) {
+__attribute__((noinline)) __attribute__((optimize("O1"))) int
+ol_gt_scheduler_run(void) {
     if (!g_thread_scheduler && ol_gt_scheduler_init() != 0) {
         return -1;
     }
@@ -2924,13 +2915,15 @@ int ol_gt_scheduler_run(void) {
 
         /* Pop next ready thread (highest priority first). */
         ol_gt_t* cur = NULL;
-        for (int pri = OL_GT_PRIORITY_REALTIME;
-             pri >= OL_GT_PRIORITY_IDLE; pri--) {
+        for (int pri = OL_GT_PRIORITY_REALTIME; pri >= OL_GT_PRIORITY_IDLE;
+             pri--) {
             cur = (ol_gt_t*)ol_work_stealing_queue_pop(
                 &g_thread_scheduler->queues[pri]);
-            if (cur) break;
+            if (cur)
+                break;
         }
-        if (!cur) break;
+        if (!cur)
+            break;
 
         g_gt_driver_current = cur;
         ol_gt_state_t s =
@@ -2961,7 +2954,8 @@ int ol_gt_scheduler_run(void) {
  * @brief Block the current green thread.
  */
 void ol_gt_block(ol_gt_t* gt) {
-    if (!gt || !g_gt_driver_mode) return;
+    if (!gt || !g_gt_driver_mode)
+        return;
     atomic_store_explicit(
         &gt->state, OL_GT_STATE_WAITING, memory_order_release);
     ol_gt_yield();
@@ -2971,16 +2965,21 @@ void ol_gt_block(ol_gt_t* gt) {
  * @brief Wake a blocked green thread.
  */
 void ol_gt_wake(ol_gt_t* gt) {
-    if (!gt) return;
-    if (!g_thread_scheduler) return;
+    if (!gt)
+        return;
+    if (!g_thread_scheduler)
+        return;
     /* v1.3.4.1: state is atomic_uint_fast32_t (8 bytes on x86_64),
      * not ol_gt_state_t (4 bytes). CAS needs a pointer to the exact
      * storage type. Use uint_fast32_t, not the enum. */
     uint_fast32_t expected = (uint_fast32_t)OL_GT_STATE_WAITING;
     if (atomic_compare_exchange_strong_explicit(
-            &gt->state, &expected, (uint_fast32_t)OL_GT_STATE_READY,
-            memory_order_acq_rel, memory_order_acquire)) {
-        ol_work_stealing_queue_push(
-            &g_thread_scheduler->queues[gt->priority], gt);
+            &gt->state,
+            &expected,
+            (uint_fast32_t)OL_GT_STATE_READY,
+            memory_order_acq_rel,
+            memory_order_acquire)) {
+        ol_work_stealing_queue_push(&g_thread_scheduler->queues[gt->priority],
+                                    gt);
     }
 }
