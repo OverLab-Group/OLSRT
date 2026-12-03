@@ -1,61 +1,68 @@
-#ifndef OL_GLOBALS_H
-#define OL_GLOBALS_H
+/*
+ * ol_globals.h - project-wide version macros and runtime metadata.
+ *
+ * This header is the single source of truth for the OLSRT version
+ * number. ci/_common.py:read_version() parses the macros below, so
+ * keep the format exact:
+ *
+ *     #define OL_VERSION_MAJOR  <int>
+ *     #define OL_VERSION_MINOR  <int>
+ *     #define OL_VERSION_PATCH  <int>
+ *     #define OL_VERSION_TWEAK  <int>
+ *
+ * Bump PATCH for bug fixes, MINOR for new features, MAJOR for
+ * breaking changes. TWEAK is reserved for hotfix rebuilds of the
+ * same release and is normally 0.
+ */
+#ifndef OLSRT_OL_GLOBALS_H
+#define OLSRT_OL_GLOBALS_H
 
-#include <stdint.h>
-#include <stddef.h>
-#include <stdbool.h>
-
-/* -----------------------------------------------------
- * Runtime version information
- * ----------------------------------------------------- */
 #define OL_VERSION_MAJOR 1
 #define OL_VERSION_MINOR 3
 #define OL_VERSION_PATCH 5
+#define OL_VERSION_TWEAK 0
 
+/* Stringification helpers (double expansion so macros inside the
+ * arguments are expanded before being stringified). */
+#define OLSRT_STRINGIFY_(x) #x
+#define OLSRT_STRINGIFY(x)  OLSRT_STRINGIFY_(x)
 
-#define OL_VERSION_TWEAK 0  /* v1.3.5: no tweak */
-/* -----------------------------------------------------
- * Core runtime configuration
- * ----------------------------------------------------- */
-#define OL_MAX_THREADS 64       // Maximum number of worker threads
-#define OL_MAX_STREAMS 1024     // Maximum concurrent streams
-#define OL_LOG_BUFFER_SIZE 8192 // Log buffer size (critical for performance)
+#if OL_VERSION_TWEAK == 0
+#  define OL_VERSION_STRING \
+       OLSRT_STRINGIFY(OL_VERSION_MAJOR) "." \
+       OLSRT_STRINGIFY(OL_VERSION_MINOR) "." \
+       OLSRT_STRINGIFY(OL_VERSION_PATCH)
+#else
+#  define OL_VERSION_STRING \
+       OLSRT_STRINGIFY(OL_VERSION_MAJOR) "." \
+       OLSRT_STRINGIFY(OL_VERSION_MINOR) "." \
+       OLSRT_STRINGIFY(OL_VERSION_PATCH) "." \
+       OLSRT_STRINGIFY(OL_VERSION_TWEAK)
+#endif
 
-/* -----------------------------------------------------
- * Global status codes
- * ----------------------------------------------------- */
-typedef enum {
-    OL_STATUS_OK = 0,       // Operation successful
-    OL_STATUS_ERROR = -1,   // Generic error
-    OL_STATUS_TIMEOUT = -2, // Timeout occurred
-    OL_STATUS_BUSY = -3     // Resource busy
-} ol_status_t;
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-/* -----------------------------------------------------
- * Runtime global state
- * This structure holds the most important runtime-wide
- * variables. It is shared across all modules.
- * ----------------------------------------------------- */
-typedef struct {
-    uint32_t thread_count; // Active threads in runtime
-    uint32_t stream_count; // Active streams in runtime
-    bool debug_mode;       // Debug mode flag
-    char runtime_id[64];   // Unique runtime identifier
-} ol_runtime_globals_t;
+/* Human-readable version, e.g. "1.3.5". */
+static inline const char *ol_version_string(void)
+{
+    return OL_VERSION_STRING;
+}
 
-/* -----------------------------------------------------
- * Global variable declaration
- * Defined in ol_globals.c
- * ----------------------------------------------------- */
-extern ol_runtime_globals_t OL_GLOBALS;
+/* Numeric version packed as
+ *   (major << 24) | (minor << 16) | (patch << 8) | tweak.
+ * Useful for compile-time / run-time version checks. */
+static inline unsigned long ol_version_number(void)
+{
+    return ((unsigned long)OL_VERSION_MAJOR << 24)
+         | ((unsigned long)OL_VERSION_MINOR << 16)
+         | ((unsigned long)OL_VERSION_PATCH << 8)
+         |  (unsigned long)OL_VERSION_TWEAK;
+}
 
-/* -----------------------------------------------------
- * Global functions
- * These functions are critical for initializing and
- * shutting down the runtime environment.
- * ----------------------------------------------------- */
-int ol_globals_init(void);     // Initialize global runtime variables
-int ol_globals_shutdown(void); // Cleanup global runtime variables
-void ol_get_version(char* buffer, size_t size); // Return runtime version string
+#ifdef __cplusplus
+}
+#endif
 
-#endif /* OL_GLOBALS_H */
+#endif /* OLSRT_OL_GLOBALS_H */

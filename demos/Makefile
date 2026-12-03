@@ -1,59 +1,75 @@
-# demos/Makefile
-# Build all OLSRT demos against the local source tree.
+# demos/Makefile - build the runnable examples against libolsrt.
+#
+# Layout:
+#   demos/*.c          the showcase demos (built by `all`)
+#   demos/olsrt/*.c    reference implementations of the same demos
+#   demos/libuv/*.c    libuv variants (built by `make libuv`, if libuv
+#                      is discoverable via pkg-config)
+#   demos/gold_ws/     an unrelated web-server sample (built by
+#                      `make gold_ws` if it has its own Makefile)
+#
+# The shared library is rebuilt into build/demos/ and the demos link
+# against it via rpath, so `make -C demos` works from a clean tree
+# without requiring a pre-installed libolsrt.
 
-CC      := cc
-ROOT    := ..
+CC       ?= cc
+CFLAGS   ?= -std=gnu11 -O2
+CPPFLAGS ?= -I../includes -I../includes/code -I../includes/code/streams \
+            -I../includes/code/network -I../includes/runtime
+LDFLAGS  ?=
 
-CFLAGS := -std=gnu11 -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L \
-          -DOL_DISABLE_NUMA=1 -O2 -fomit-frame-pointer -Wall -Wextra
-LDFLAGS := -lpthread -lrt -ldl -lnuma
+LIBS := -lpthread -lrt -ldl
+ifneq ($(NO_NUMA),1)
+ifeq ($(shell test -f /usr/include/numa.h && echo yes),yes)
+LIBS += -lnuma
+endif
+endif
 
-INC     := -I$(ROOT)/includes \
-           -I$(ROOT)/includes/code \
-           -I$(ROOT)/includes/code/streams \
-           -I$(ROOT)/includes/runtime
+LIB_DIR     := ../build/demos
+LIB         := $(LIB_DIR)/libolsrt.so
+LIB_SRCS    := $(wildcard ../src/code/streams/*.c) \
+               $(wildcard ../src/code/network/*.c)
+LIB_OBJS    := $(patsubst ../src/code/%.c,$(LIB_DIR)/%.o,$(LIB_SRCS))
 
-LIB_SRC := $(wildcard $(ROOT)/src/code/streams/*.c)
-LIB_SRC += $(ROOT)/src/code/network/ol_tcp.c
-LIB     := libolsrt.so
+DEMO_SRCS   := $(wildcard *.c)
+DEMOS       := $(patsubst %.c,$(LIB_DIR)/%,$(DEMO_SRCS))
 
-DEMOS   := 01_hello_actor 02_channel 03_parallel 04_timers 05_promise 06_dataflow 07_http_server \
-           08_coroutines 09_supervisor 10_reactive 11_streams 12_semaphores 13_actor_supervisor 14_actor_channel \
-           15_reactive_loop 16_full_stack
-
-.PHONY: all clean run run01 run02 run03 run04 run05 run06 run07 run08 run09 run10 run11 run12 run13 run14 run15 run16
-
+.PHONY: all clean libuv gold_ws
 all: $(DEMOS)
 
-$(LIB): $(LIB_SRC)
-	$(CC) $(CFLAGS) -fPIC -shared $(INC) $(LIB_SRC) -o $(LIB) $(LDFLAGS)
+$(LIB_DIR)/%.o: ../src/code/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC $(CPPFLAGS) -c $< -o $@
 
-%: %.c $(LIB)
-	$(CC) $(CFLAGS) $(INC) $< -L. -lolsrt -Wl,-rpath,'$$ORIGIN' $(LDFLAGS) -o $@
+$(LIB): $(LIB_OBJS)
+	$(CC) -shared -o $@ $^ $(LIBS)
 
-run: run01 run02 run03 run04 run05 run06 run07 run08 run09 run10 run11 run12 run13 run14 run15 run16
+$(LIB_DIR)/%: %.c $(LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< -L$(LIB_DIR) -lolsrt \
+	       -Wl,-rpath,$(abspath $(LIB_DIR)) $(LIBS) -o $@
 
-run01: 01_hello_actor ; ./01_hello_actor
-run02: 02_channel ; ./02_channel
-run03: 03_parallel ; ./03_parallel
-run04: 04_timers ; ./04_timers
-run05: 05_promise ; ./05_promise
-run06: 06_dataflow ; ./06_dataflow
-run08: 08_coroutines ; ./08_coroutines
-run09: 09_supervisor ; ./09_supervisor
-run10: 10_reactive ; ./10_reactive
-run11: 11_streams ; ./11_streams
-run12: 12_semaphores ; ./12_semaphores
-run13: 13_actor_supervisor ; ./13_actor_supervisor
-run14: 14_actor_channel ; ./14_actor_channel
-run15: 15_reactive_loop ; ./15_reactive_loop
-run16: 16_full_stack ; ./16_full_stack
+libuv:
+	@if command -v pkg-config >/dev/null 2>&1 && \
+	    pkg-config --exists libuv 2>/dev/null; then \
+	    $(MAKE) $(LIB); \
+	    for s in libuv/*.c; do \
+	        b=$(LIB_DIR)/$$(basename $$s .c); \
+	        $(CC) $(CFLAGS) $(CPPFLAGS) $(shell pkg-config --cflags libuv) \
+	              $$s $(shell pkg-config --libs libuv) \
+	              -L$(LIB_DIR) -lolsrt -Wl,-rpath,$(abspath $(LIB_DIR)) \
+	              $(LIBS) -o $$b || exit 1; \
+	    done; \
+	else \
+	    echo "libuv: libuv not found via pkg-config, skipping"; \
+	fi
 
-run07: 07_http_server
-	@echo "Run './07_test.sh' from another terminal, or manually:"
-	@echo "  ./07_http_server &"
-	@echo "  curl -s http://127.0.0.1:8080/"
-	@echo "  # repeat 3 times"
+gold_ws:
+	@if [ -f gold_ws/Makefile ]; then \
+	    $(MAKE) -C gold_ws LIB_DIR=$(abspath $(LIB_DIR)); \
+	else \
+	    echo "gold_ws: no Makefile, skipping"; \
+	fi
 
 clean:
-	rm -f $(LIB) $(DEMOS)
+	rm -rf $(LIB_DIR)
