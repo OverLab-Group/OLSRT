@@ -42,20 +42,38 @@ OLSRT exposes several ways to express concurrency:
   `ol_deadlines`).
 - **Supervision** (`ol_supervisor`).
 
-TODO(maintainer): document the **shared core** that all of the
-above are built on. Specifically answer:
+The shared core is a critical architectural area that must
+be documented and verified against the implementation.
 
-1. Is there a single scheduler / executor that actors, promises,
-   coroutines and the event loop all share? If yes, where does it
-   live (file) and what is its interface?
-2. Which modules are pure data structures (channels, semaphores)
-   versus which ones require the scheduler (promises, async, await)?
-3. What is the memory model — are actor mailboxes lock-free, mutex
-   protected, or single-writer? Which file documents the contract?
-4. How does cancellation propagate across the layers (promise →
-   actor → supervisor)?
-5. What is the threading model — one OS thread per actor, a thread
-   pool, or cooperative on a poller?
+The authoritative contract inventory is maintained in:
+
+- `docs/CORE_CONTRACTS.md`
+
+The current documentation does not yet establish a verified,
+unified contract for the following areas:
+
+1. Scheduler / executor ownership and integration.
+2. Actor, Promise, Coroutine and Event Loop execution semantics.
+3. Threading model and synchronization guarantees.
+4. Memory ownership and lifetime rules.
+5. Cancellation propagation.
+6. Resource cleanup and shutdown behavior.
+
+These properties MUST be derived from the implementation and
+tests. They MUST NOT be assumed from public API names alone.
+
+Each contract must eventually identify:
+
+- The responsible implementation files.
+- The public API involved.
+- The observable behavior.
+- The applicable invariants.
+- The tests that verify the behavior.
+- Known limitations.
+
+Until these contracts are verified, OLSRT must not claim a
+single shared scheduler, universal thread safety, or unified
+cancellation semantics merely because related APIs exist.
 
 Until this section is filled in, treat the 28 header files under
 `includes/code/streams/` as the authoritative API surface and read

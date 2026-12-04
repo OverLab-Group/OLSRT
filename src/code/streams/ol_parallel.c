@@ -53,7 +53,9 @@ struct ol_parallel_pool {
 
     /* State flags */
     bool running;       /* accepting work */
-    bool shutting_down; /* shutdown in progress */
+    bool shutting_down; /* shutdown has been requested */
+    bool joined;        /* all worker threads have been joined */
+    bool join_in_progress; /* one caller owns the join operation */
 
     /* Active workers currently executing a task (for flush) */
     size_t active_workers;
@@ -61,8 +63,11 @@ struct ol_parallel_pool {
 
 /* Internal helpers */
 
-static void ol_enqueue_task(ol_parallel_pool_t* p, ol_task_fn fn, void* arg) {
+static int ol_enqueue_task(ol_parallel_pool_t* p, ol_task_fn fn, void* arg) {
     ol_task_node_t* node = (ol_task_node_t*)malloc(sizeof(ol_task_node_t));
+    if (!node)
+        return -1;
+
     node->fn = fn;
     node->arg = arg;
     node->next = NULL;
@@ -73,6 +78,7 @@ static void ol_enqueue_task(ol_parallel_pool_t* p, ol_task_fn fn, void* arg) {
         p->q_tail = node;
     }
     p->q_size++;
+    return 0;
 }
 
 static int
@@ -181,6 +187,8 @@ ol_parallel_pool_t* ol_parallel_create(size_t num_threads) {
     p->q_size = 0;
     p->running = true;
     p->shutting_down = false;
+    p->joined = false;
+    p->join_in_progress = false;
     p->active_workers = 0;
 
     if (ol_mutex_init(&p->mu) != 0) {
@@ -239,7 +247,10 @@ int ol_parallel_submit(ol_parallel_pool_t* p, ol_task_fn fn, void* arg) {
         ol_mutex_unlock(&p->mu);
         return -2; /* not accepting work */
     }
-    ol_enqueue_task(p, fn, arg);
+    if (ol_enqueue_task(p, fn, arg) != 0) {
+        ol_mutex_unlock(&p->mu);
+        return -1; /* allocation failure */
+    }
     /* Wake one worker */
     ol_cond_signal(&p->cv_has_work);
     ol_mutex_unlock(&p->mu);
@@ -267,26 +278,52 @@ int ol_parallel_shutdown(ol_parallel_pool_t* p, bool drain) {
         return -1;
 
     ol_mutex_lock(&p->mu);
+
+    /* Serialize callers; the first caller chooses drain/discard policy. */
+    while (p->join_in_progress && !p->joined) {
+        int r = ol_cond_wait_until(&p->cv_idle, &p->mu, /*infinite*/ 0);
+        if (r < 0) {
+            ol_mutex_unlock(&p->mu);
+            return -1;
+        }
+    }
+
+    if (p->joined) {
+        ol_mutex_unlock(&p->mu);
+        return 0;
+    }
+
+    p->join_in_progress = true;
     p->shutting_down = true;
-    /* Stop accepting new tasks */
     p->running = false;
 
     if (!drain) {
-        /* Cancel pending tasks (not-yet-started) */
+        /* Cancel pending tasks (not-yet-started). */
         ol_clear_queue(p);
+        if (p->active_workers == 0)
+            ol_cond_broadcast(&p->cv_idle);
     }
-    /* Wake all workers so they can exit (queue may be empty or will be drained) */
+
     ol_cond_broadcast(&p->cv_has_work);
     ol_mutex_unlock(&p->mu);
 
-    /* If drain requested, wait until workers finish outstanding tasks */
-    if (drain)
-        (void)ol_parallel_flush(p);
-
-    /* Join all worker threads */
-    for (size_t i = 0; i < p->nthreads; i++) {
-        ol_thread_join(p->threads[i]);
+    if (drain && ol_parallel_flush(p) != 0) {
+        ol_mutex_lock(&p->mu);
+        p->join_in_progress = false;
+        ol_cond_broadcast(&p->cv_idle);
+        ol_mutex_unlock(&p->mu);
+        return -1;
     }
+
+    /* Exactly one shutdown caller joins each worker. */
+    for (size_t i = 0; i < p->nthreads; i++)
+        ol_thread_join(p->threads[i]);
+
+    ol_mutex_lock(&p->mu);
+    p->joined = true;
+    p->join_in_progress = false;
+    ol_cond_broadcast(&p->cv_idle);
+    ol_mutex_unlock(&p->mu);
 
     return 0;
 }
