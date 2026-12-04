@@ -58,3 +58,6 @@ changepart.py
 /docs/*_PATCH.md
 /docs/*_README.md
 /docs/*-LIMITATIONS.md
+/docs/audits/
+olsrt_*.sh
+olsrt_*.py
