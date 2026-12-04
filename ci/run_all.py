@@ -23,6 +23,7 @@ from _common import chdir_to_root
 # Order matters: cheap static checks first, expensive dynamic checks
 # later, informational-only tools last.
 TOOLS = [
+    "test_ci.py",
     "version_check.py",
     "warnings_check.py",
     "format_check.py",
@@ -46,6 +47,7 @@ TOOLS = [
     "commit_check.py",
     "build_matrix.py",
     "reproducible_check.py",
+    "include_check.py",
 ]
 
 def main(argv=None):

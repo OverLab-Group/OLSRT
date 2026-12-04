@@ -22,11 +22,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import Reporter, chdir_to_root, run
 
+# Conventional Commits types.
+# https://www.conventionalcommits.org/en/v1.0.0/#summary
 TYPES = {
     "feat", "fix", "docs", "style", "refactor", "perf", "test",
     "build", "ci", "chore", "revert",
-    "actor", "network", "leaks", "wave1", "tools",
 }
+
+# Legacy type names used before standardisation. Reported as skips
+# by default, failures under --strict. New work should use a
+# standard type plus a scope: "feat(actor): ..." not "actor: ...".
+LEGACY_TYPES = {"actor", "network", "leaks", "wave1", "tools"}
 
 SUBJECT_RE = re.compile(
     r"^(?P<type>[a-z]+)"
@@ -41,9 +47,19 @@ def main(argv=None):
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-n", "--n", type=int, default=10,
                     help="How many recent commits to inspect.")
+    ap.add_argument("--strict", action="store_true",
+                    help="Fail on legacy commit types too.")
     args = ap.parse_args(argv)
 
     r = Reporter("commit_check", verbose=args.verbose)
+
+    # Tarball builds, vendored copies and plain directories are not
+    # git repositories. Skip cleanly rather than fail the pipeline.
+    rc, out, err = run(
+        ["git", "rev-parse", "--is-inside-work-tree"], timeout=10)
+    if rc != 0 or out.strip() != "true":
+        r.skip("git repo", "not a git repository")
+        return r.exit_code()
 
     rc, out, err = run(
         ["git", "log", "--format=%H%x09%s", "-n", str(args.n)])
@@ -79,6 +95,14 @@ def main(argv=None):
             r.fail(short, "not Conventional: %r" % subject[:60])
             continue
         t = m.group("type")
+        if t in LEGACY_TYPES:
+            if args.strict:
+                r.fail(short,
+                       "legacy type %r; use feat(%s): ..."
+                       % (t, t))
+            else:
+                r.skip("%s (legacy type %r)" % (short, t))
+            continue
         if t not in TYPES:
             r.fail(short, "unknown type %r" % t)
             continue

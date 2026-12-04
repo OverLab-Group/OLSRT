@@ -309,9 +309,11 @@ def classify(block, params, has_return):
         return "MISSING"
     missing = []
     for p in params:
-        if not re.search(r"@param\s+" + re.escape(p) + r"\b", block):
+        if not re.search(
+                r"@param(\[[^\]]*\])?\s+"
+                + re.escape(p) + r"\b", block):
             missing.append(p)
-    if has_return and not re.search(r"@return\b", block):
+    if has_return and not re.search(r"@returns?\b", block):
         missing.append("(return)")
     return "RICH" if not missing else "PARTIAL"
 

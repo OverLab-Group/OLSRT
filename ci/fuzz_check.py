@@ -17,7 +17,8 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Reporter, chdir_to_root, has_tool, run
+from _common import (Reporter, chdir_to_root, has_tool, run,
+                     LINK_LIBS)
 
 INCLUDES = ["includes", "includes/code", "includes/code/streams",
             "includes/runtime"]
@@ -44,7 +45,7 @@ def run_libfuzzer(reporter, target, seconds, verbose):
         cmd += ["-I" + i for i in INCLUDES]
         cmd += [target]
         cmd += lib_sources
-        cmd += ["-o", exe, "-lpthread", "-lrt", "-ldl"]
+        cmd += ["-o", exe] + LINK_LIBS
         rc, out, err = run(cmd)
         if rc != 0:
             reporter.fail("libFuzzer build", Path(target).name)
@@ -76,7 +77,7 @@ def run_afl(reporter, target, seconds, verbose):
         cmd += [target]
         cmd += sorted(str(p) for p in
                       Path("src/code/streams").glob("*.c"))
-        cmd += ["-o", exe, "-lpthread", "-lrt", "-ldl"]
+        cmd += ["-o", exe] + LINK_LIBS
         rc, out, err = run(cmd)
         if rc != 0:
             reporter.fail("afl build")

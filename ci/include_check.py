@@ -41,11 +41,14 @@ def self_contained(reporter, verbose):
     with tempfile.TemporaryDirectory(prefix="olsrt_hdr_") as tmp:
         bad = 0
         for hdr in hdrs:
+            hdr_path = Path(hdr).resolve()
+            hdr_dir = str(hdr_path.parent)
             src = os.path.join(tmp, "probe.c")
             with open(src, "w") as f:
                 f.write('#include "%s"\nint main(void){return 0;}\n'
-                        % hdr)
-            cmd = [cc, "-std=gnu11", "-fsyntax-only"]
+                        % hdr_path.name)
+            cmd = [cc, "-std=gnu11", "-fsyntax-only",
+                   "-I" + hdr_dir]
             cmd += ["-I" + i for i in INCLUDE_DIRS]
             cmd += [src]
             rc, _, err = run(cmd)
@@ -53,6 +56,8 @@ def self_contained(reporter, verbose):
                 bad += 1
                 if verbose:
                     print("    %s" % hdr)
+                    if err:
+                        print("      " + err.splitlines()[-1])
         if bad:
             reporter.fail("self-contained headers",
                           "%d of %d" % (bad, len(hdrs)))
