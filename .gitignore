@@ -16,6 +16,8 @@
 /history/
 *.pre_v1.3.*
 /pre_v1.3.*
+*.bak
+.bak*
 
 # Coverage / profiling
 *.gcda
