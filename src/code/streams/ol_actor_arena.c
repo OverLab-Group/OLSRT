@@ -30,6 +30,7 @@
 #include "ol_lock_mutex.h"
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <assert.h>
 
@@ -50,11 +51,33 @@
      * @note Cached after first call for efficiency.
      */
 static size_t ol_get_page_size(void) {
-    static size_t page_size = 0;
-    if (page_size == 0) {
-        page_size = sysconf(_SC_PAGESIZE);
+    static int state =
+        0; /* 0=uninitialized, 1=initializing, 2=ready, -1=failed */
+    static size_t cached_page_size = 0;
+    int current = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (current == 2)
+        return __atomic_load_n(&cached_page_size, __ATOMIC_RELAXED);
+    if (current == -1)
+        return 0;
+
+    int expected = 0;
+    if (__atomic_compare_exchange_n(
+            &state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        long raw = sysconf(_SC_PAGESIZE);
+        if (raw <= 0) {
+            __atomic_store_n(&state, -1, __ATOMIC_RELEASE);
+            return 0;
+        }
+        __atomic_store_n(&cached_page_size, (size_t)raw, __ATOMIC_RELAXED);
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+        return (size_t)raw;
     }
-    return page_size;
+
+    do {
+        current = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    } while (current == 1);
+    return current == 2 ? __atomic_load_n(&cached_page_size, __ATOMIC_RELAXED)
+                        : 0;
 }
 #define OL_PAGE_SIZE ol_get_page_size()
 #define OL_ALIGN_TO_PAGE(addr)                                                 \
@@ -98,11 +121,11 @@ typedef struct arena_header {
  * magic, and guard patterns for overflow detection.
  */
 typedef struct alloc_header {
-    size_t
-        size; /**< Size of user data (lower 32 bits) + alignment offset (upper 32 bits) */
-    uint32_t magic;          /**< Magic number for validation (ALLOC_MAGIC) */
-    uint8_t guard_start[16]; /**< Start guard pattern for overflow detection */
-    /* User data follows immediately after this header */
+    size_t size;         /* User-visible payload size. */
+    size_t block_size;   /* Full block size returned to the free list. */
+    size_t block_offset; /* Distance from block start to this header. */
+    uint32_t magic;
+    uint8_t guard_start[16];
 } alloc_header_t;
 
 /**
@@ -142,6 +165,26 @@ struct ol_arena {
     /* Synchronization */
     ol_mutex_t mutex; /**< Mutex for thread-safe operations */
 
+    /*
+     * Root arena mapping:
+     *
+     * [ guard_before ][ arena mapping ][ guard_after ]
+     *
+     * Sub-arenas leave these fields NULL/zero.
+     */
+    void* backing_mapping;
+    size_t backing_mapping_size;
+
+    /* Sub-arena ownership / relocation pinning */
+    bool is_subarena;
+    struct ol_arena* parent;
+    void* backing_allocation;
+    size_t
+        child_count; /* Direct children; pins this arena against relocation */
+    size_t
+        pending_child_count; /* Children whose backing allocation is in progress */
+    bool destroying;         /* Reject new operations after teardown begins */
+
     /* Statistics */
     size_t total_allocations; /**< Total allocations in arena lifetime */
     size_t total_frees;       /**< Total frees in arena lifetime */
@@ -163,51 +206,82 @@ struct ol_arena {
  *       - Windows: VirtualAlloc with PAGE_READONLY
  *       - Unix: mmap with PROT_READ
  */
+
+/*
+ * Validate the complete backing mapping before publishing it into an arena.
+ * This function does not mutate arena state.
+ */
+static bool ol_arena_validate_mapping(void* mapping,
+                                      size_t mapping_size,
+                                      arena_header_t* header,
+                                      size_t total_size,
+                                      size_t page_size) {
+    if (!mapping || !header || page_size == 0 ||
+        (page_size & (page_size - 1)) != 0) {
+        return false;
+    }
+
+    if (page_size > SIZE_MAX / 2)
+        return false;
+    const size_t guard_span = page_size * 2;
+
+    if (total_size < sizeof(arena_header_t) ||
+        total_size > SIZE_MAX - guard_span) {
+        return false;
+    }
+
+    const size_t expected_mapping_size = total_size + guard_span;
+
+    if (mapping_size != expected_mapping_size) {
+        return false;
+    }
+
+    const uintptr_t mapping_addr = (uintptr_t)mapping;
+
+    if (mapping_addr % page_size != 0 ||
+        mapping_addr > UINTPTR_MAX - mapping_size ||
+        mapping_addr > UINTPTR_MAX - page_size) {
+        return false;
+    }
+
+    const uintptr_t expected_header_addr = mapping_addr + page_size;
+
+    if ((uintptr_t)header != expected_header_addr ||
+        expected_header_addr > UINTPTR_MAX - total_size) {
+        return false;
+    }
+
+    const uintptr_t guard_after_addr = expected_header_addr + total_size;
+    const uintptr_t mapping_end_addr = mapping_addr + mapping_size;
+
+    if (guard_after_addr > UINTPTR_MAX - page_size ||
+        guard_after_addr + page_size != mapping_end_addr) {
+        return false;
+    }
+
+    return true;
+}
+
 static int ol_arena_init_guards(ol_arena_t* arena) {
-    if (!arena || !arena->header) {
+    if (!arena || !arena->header || arena->is_subarena ||
+        !arena->backing_mapping || arena->backing_mapping_size == 0) {
         return OL_ERROR;
     }
 
-    arena->guard_size = OL_PAGE_SIZE;
+    const size_t page_size = (size_t)OL_PAGE_SIZE;
+    const size_t total_size = arena->header->total_size;
 
-    /* Create guard page before arena */
-#if defined(_WIN32)
-    arena->guard_before = VirtualAlloc(
-        NULL, arena->guard_size, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
-    if (!arena->guard_before) {
+    if (!ol_arena_validate_mapping(arena->backing_mapping,
+                                   arena->backing_mapping_size,
+                                   arena->header,
+                                   total_size,
+                                   page_size)) {
         return OL_ERROR;
     }
-#else
-    arena->guard_before = mmap(
-        NULL, arena->guard_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (arena->guard_before == MAP_FAILED) {
-        arena->guard_before = NULL;
-        return OL_ERROR;
-    }
-#endif
 
-    /* Create guard page after arena */
-    void* arena_end = (char*)arena->memory_pool + arena->pool_size;
-#if defined(_WIN32)
-    arena->guard_after = VirtualAlloc(
-        arena_end, arena->guard_size, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
-    if (!arena->guard_after) {
-        VirtualFree(arena->guard_before, 0, MEM_RELEASE);
-        return OL_ERROR;
-    }
-#else
-    arena->guard_after = mmap(arena_end,
-                              arena->guard_size,
-                              PROT_READ,
-                              MAP_PRIVATE | MAP_ANONYMOUS,
-                              -1,
-                              0);
-    if (arena->guard_after == MAP_FAILED) {
-        arena->guard_after = NULL;
-        munmap(arena->guard_before, arena->guard_size);
-        return OL_ERROR;
-    }
-#endif
+    arena->guard_size = page_size;
+    arena->guard_before = arena->backing_mapping;
+    arena->guard_after = (char*)arena->header + total_size;
 
     return OL_SUCCESS;
 }
@@ -220,26 +294,20 @@ static int ol_arena_init_guards(ol_arena_t* arena) {
  * @note Platform-specific cleanup of guard page memory.
  */
 static void ol_arena_destroy_guards(ol_arena_t* arena) {
-    if (!arena)
+    if (!arena) {
         return;
-
-    if (arena->guard_before) {
-#if defined(_WIN32)
-        VirtualFree(arena->guard_before, 0, MEM_RELEASE);
-#else
-        munmap(arena->guard_before, arena->guard_size);
-#endif
-        arena->guard_before = NULL;
     }
 
-    if (arena->guard_after) {
-#if defined(_WIN32)
-        VirtualFree(arena->guard_after, 0, MEM_RELEASE);
-#else
-        munmap(arena->guard_after, arena->guard_size);
-#endif
-        arena->guard_after = NULL;
-    }
+    /*
+     * Guard pages are part of the root backing mapping.
+     * Do not unmap them independently.
+     *
+     * The complete mapping is released by root destruction or replaced
+     * during expansion.
+     */
+    arena->guard_before = NULL;
+    arena->guard_after = NULL;
+    arena->guard_size = 0;
 }
 
 /**
@@ -315,7 +383,8 @@ static arena_free_node_t** ol_arena_find_free_block(ol_arena_t* arena,
  *       (at least sizeof(arena_free_node_t) + 16 bytes).
  */
 static void ol_arena_split_free_block(arena_free_node_t* block, size_t size) {
-    if (!block || block->size < size + sizeof(arena_free_node_t) + 16) {
+    if (!block || block->size < size ||
+        block->size - size < sizeof(arena_free_node_t) + 16) {
         return; /* Not worth splitting */
     }
 
@@ -346,10 +415,16 @@ static void ol_arena_coalesce_free_blocks(ol_arena_t* arena) {
     while (current && current->next) {
         void* current_end = (char*)current + current->size;
         if (current_end == (void*)current->next) {
-            /* Merge current with next (they're adjacent) */
+            /* Merge only if the combined size is representable. */
+            if (current->next->size > SIZE_MAX - current->size) {
+                current = current->next;
+                continue;
+            }
+
             current->size += current->next->size;
             current->next = current->next->next;
-            arena->header->free_blocks--;
+            if (arena->header->free_blocks > 0)
+                arena->header->free_blocks--;
         } else {
             current = current->next;
         }
@@ -372,119 +447,362 @@ static void ol_arena_coalesce_free_blocks(ol_arena_t* arena) {
  *       - Other Unix: mmap new region and copy
  */
 static int ol_arena_expand_pool(ol_arena_t* arena, size_t additional_size) {
-    if (!arena || additional_size == 0) {
+    if (!arena || additional_size == 0 || arena->is_subarena ||
+        arena->child_count != 0 || arena->pending_child_count != 0 ||
+        arena->destroying || !arena->header || !arena->backing_mapping ||
+        arena->header->allocated_blocks != 0 || arena->free_list != NULL) {
         return OL_ERROR;
     }
 
-    /* Calculate new total size */
-    size_t old_total_size = arena->header->total_size;
-    size_t new_total_size = old_total_size + additional_size;
-    size_t new_pool_size = new_total_size - sizeof(arena_header_t);
+    const size_t page_size = (size_t)OL_PAGE_SIZE;
 
-    /* Reallocate memory (platform-specific strategies) */
+    if (page_size == 0 || additional_size % page_size != 0) {
+        return OL_ERROR;
+    }
+
+    const size_t header_span = (size_t)OL_ALIGN_TO_PAGE(sizeof(arena_header_t));
+
+    const size_t old_total_size = arena->header->total_size;
+
+    if (old_total_size < header_span ||
+        additional_size > SIZE_MAX - old_total_size) {
+        return OL_ERROR;
+    }
+
+    const size_t new_total_size = old_total_size + additional_size;
+
+    if (page_size > SIZE_MAX / 2)
+        return OL_ERROR;
+    const size_t guard_span = page_size * 2;
+
+    if (new_total_size > SIZE_MAX - guard_span ||
+        old_total_size > SIZE_MAX - guard_span) {
+        return OL_ERROR;
+    }
+
+    const size_t old_mapping_size = arena->backing_mapping_size;
+    const size_t new_mapping_size = new_total_size + guard_span;
+
+    if (old_mapping_size != old_total_size + guard_span) {
+        return OL_ERROR;
+    }
+
+    void* old_mapping = arena->backing_mapping;
+    void* old_header = arena->header;
+
+    void* new_mapping = NULL;
+    void* new_header = NULL;
+
 #if defined(_WIN32)
-    /* On Windows, try to use VirtualAlloc with MEM_COMMIT to expand */
-    void* old_memory = arena->header;
 
-    /* Try to commit more memory at the end of existing region */
-    void* additional_mem = VirtualAlloc((char*)old_memory + old_total_size,
-                                        additional_size,
-                                        MEM_RESERVE | MEM_COMMIT,
-                                        PAGE_READWRITE);
+    /*
+     * Reserve a complete replacement mapping with inaccessible guards.
+     * Commit only the arena's interior region.
+     */
+    new_mapping =
+        VirtualAlloc(NULL, new_mapping_size, MEM_RESERVE, PAGE_NOACCESS);
 
-    if (additional_mem == (char*)old_memory + old_total_size) {
-        /* Success! Memory expanded in-place */
-        arena->header->total_size = new_total_size;
-        arena->pool_size = new_pool_size;
-
-        /* Reinitialize guard pages for new size */
-        ol_arena_destroy_guards(arena);
-        ol_arena_init_guards(arena);
-
-        arena->expansion_count++;
-        return OL_SUCCESS;
-    }
-
-    /* Fallback to allocate new region and copy */
-    void* new_memory = VirtualAlloc(
-        NULL, new_total_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!new_memory) {
+    if (!new_mapping) {
         return OL_ERROR;
     }
 
-    memcpy(new_memory, old_memory, old_total_size);
-    VirtualFree(old_memory, 0, MEM_RELEASE);
+    new_header = (char*)new_mapping + page_size;
 
-    /* Update arena pointers */
-    arena->header = (arena_header_t*)new_memory;
-    arena->memory_pool = (char*)new_memory + sizeof(arena_header_t);
-    arena->pool_size = new_pool_size;
-    arena->header->total_size = new_total_size;
+    void* committed =
+        VirtualAlloc(new_header, new_total_size, MEM_COMMIT, PAGE_READWRITE);
+
+    if (committed != new_header) {
+        VirtualFree(new_mapping, 0, MEM_RELEASE);
+        return OL_ERROR;
+    }
+
+    memcpy(new_header, old_header, old_total_size);
+
+    ((arena_header_t*)new_header)->total_size = new_total_size;
+
+    if (!ol_arena_validate_mapping(new_mapping,
+                                   new_mapping_size,
+                                   (arena_header_t*)new_header,
+                                   new_total_size,
+                                   page_size)) {
+        VirtualFree(new_mapping, 0, MEM_RELEASE);
+        return OL_ERROR;
+    }
+
+    /*
+     * The replacement is ready and validated before the old mapping
+     * is released.
+     */
+    if (!VirtualFree(old_mapping, 0, MEM_RELEASE)) {
+        VirtualFree(new_mapping, 0, MEM_RELEASE);
+        return OL_ERROR;
+    }
 
 #else
-    /* Unix-like systems (Linux, macOS, etc.) */
-    void* new_memory = MAP_FAILED;
 
-#if defined(__linux__)
-    /* Try mremap first on Linux (most efficient) */
-    new_memory =
-        mremap(arena->header, old_total_size, new_total_size, MREMAP_MAYMOVE);
-#endif
+    /* Linux uses the portable replacement mapping fallback below. */
 
-    if (new_memory == MAP_FAILED) {
-        /* Fallback for macOS and Linux when mremap fails or not available */
-        /* First, reserve the larger address space */
-        new_memory = mmap(NULL,
-                          new_total_size,
-                          PROT_NONE,
-                          MAP_PRIVATE | MAP_ANONYMOUS,
-                          -1,
-                          0);
-        if (new_memory == MAP_FAILED) {
+    if (!new_mapping) {
+        /*
+         * Portable Unix fallback:
+         * allocate a new inaccessible mapping, enable the interior,
+         * copy old contents, then release the old mapping.
+         */
+        new_mapping = mmap(NULL,
+                           new_mapping_size,
+                           PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS,
+                           -1,
+                           0);
+
+        if (new_mapping == MAP_FAILED) {
             return OL_ERROR;
         }
 
-        /* Map the old memory at the start of new region */
-        if (mmap(new_memory,
-                 old_total_size,
-                 PROT_READ | PROT_WRITE,
-                 MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
-                 -1,
-                 0) == MAP_FAILED) {
-            munmap(new_memory, new_total_size);
+        new_header = (char*)new_mapping + page_size;
+
+        if (mprotect(new_header, new_total_size, PROT_READ | PROT_WRITE) != 0) {
+            munmap(new_mapping, new_mapping_size);
             return OL_ERROR;
         }
 
-        /* Map the additional memory after the old region */
-        void* additional_start = (char*)new_memory + old_total_size;
-        if (mmap(additional_start,
-                 additional_size,
-                 PROT_READ | PROT_WRITE,
-                 MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
-                 -1,
-                 0) == MAP_FAILED) {
-            munmap(new_memory, new_total_size);
+        memcpy(new_header, old_header, old_total_size);
+
+        ((arena_header_t*)new_header)->total_size = new_total_size;
+
+        if (!ol_arena_validate_mapping(new_mapping,
+                                       new_mapping_size,
+                                       (arena_header_t*)new_header,
+                                       new_total_size,
+                                       page_size)) {
+            munmap(new_mapping, new_mapping_size);
             return OL_ERROR;
         }
 
-        /* Now we can unmap the old region */
-        munmap(arena->header, old_total_size);
+        if (munmap(old_mapping, old_mapping_size) != 0) {
+            munmap(new_mapping, new_mapping_size);
+            return OL_ERROR;
+        }
     }
 
-    /* Update arena pointers */
-    arena->header = (arena_header_t*)new_memory;
-    arena->memory_pool = (char*)new_memory + sizeof(arena_header_t);
-    arena->pool_size = new_pool_size;
-    arena->header->total_size = new_total_size;
-#endif
+#endif /* _WIN32 */
 
-    /* Reinitialize guard pages */
-    ol_arena_destroy_guards(arena);
-    ol_arena_init_guards(arena);
+    /*
+     * Commit the replacement metadata.
+     */
+    arena->backing_mapping = new_mapping;
+    arena->backing_mapping_size = new_mapping_size;
+
+    arena->header = (arena_header_t*)new_header;
+    arena->memory_pool = (char*)new_header + header_span;
+    arena->pool_size = new_total_size - header_span;
+
+    arena->header->total_size = new_total_size;
+
+    /*
+     * The candidate mapping was validated before the old mapping
+     * was released. Publish the corresponding guard metadata directly.
+     */
+    arena->guard_size = page_size;
+    arena->guard_before = new_mapping;
+    arena->guard_after = (char*)new_header + new_total_size;
 
     arena->expansion_count++;
 
     return OL_SUCCESS;
+}
+
+
+/* Allocate a block whose returned user pointer satisfies `alignment`.
+ * The allocation header is placed immediately before the user pointer while
+ * block_offset/block_size retain the original block boundaries. */
+static void* ol_arena_alloc_internal(ol_arena_t* arena,
+                                     size_t alignment,
+                                     size_t size,
+                                     bool lock_mutex) {
+    if (!arena || size == 0 || alignment == 0 ||
+        (alignment & (alignment - 1)) != 0) {
+        return NULL;
+    }
+
+    /* Keep ordinary allocations at least 8-byte aligned. */
+    if (alignment < 8)
+        alignment = 8;
+
+    const size_t fixed_overhead = sizeof(alloc_header_t) + 16;
+    if (alignment - 1 > SIZE_MAX - fixed_overhead ||
+        size > SIZE_MAX - fixed_overhead - (alignment - 1)) {
+        return NULL;
+    }
+
+    size_t total_size = fixed_overhead + (alignment - 1) + size;
+    if (total_size > SIZE_MAX - 7)
+        return NULL;
+    total_size = (total_size + 7) & ~(size_t)7;
+
+    if (lock_mutex)
+        ol_mutex_lock(&arena->mutex);
+
+    if (!arena->header || arena->destroying ||
+        arena->header->used_size > arena->pool_size) {
+        if (lock_mutex)
+            ol_mutex_unlock(&arena->mutex);
+        return NULL;
+    }
+
+    arena_free_node_t** free_block_ptr =
+        ol_arena_find_free_block(arena, total_size);
+
+    if (!free_block_ptr || !*free_block_ptr) {
+        size_t available = arena->pool_size - arena->header->used_size;
+        if (available < total_size) {
+            size_t needed = total_size - available;
+            size_t page_extra = (size_t)OL_PAGE_SIZE;
+            if (page_extra > SIZE_MAX / 4 ||
+                needed > SIZE_MAX - page_extra * 4) {
+                if (lock_mutex)
+                    ol_mutex_unlock(&arena->mutex);
+                return NULL;
+            }
+
+            size_t expansion = needed + page_extra * 4;
+            size_t page = (size_t)OL_PAGE_SIZE;
+            if (page == 0) {
+                if (lock_mutex)
+                    ol_mutex_unlock(&arena->mutex);
+                return NULL;
+            }
+
+            size_t remainder = expansion % page;
+            if (remainder != 0) {
+                size_t padding = page - remainder;
+
+                if (expansion > SIZE_MAX - padding) {
+                    if (lock_mutex)
+                        ol_mutex_unlock(&arena->mutex);
+                    return NULL;
+                }
+
+                expansion += padding;
+            }
+
+            if (ol_arena_expand_pool(arena, expansion) != OL_SUCCESS) {
+                if (lock_mutex)
+                    ol_mutex_unlock(&arena->mutex);
+                return NULL;
+            }
+
+            /*
+             * Expansion may relocate the backing mapping.
+             * Recompute the free-list link to avoid a stale pointer.
+             */
+            free_block_ptr = ol_arena_find_free_block(arena, total_size);
+        }
+    }
+    void* block = NULL;
+    size_t block_size = total_size;
+    bool from_free_list = false;
+    size_t previous_used_size = arena->header->used_size;
+
+    if (free_block_ptr && *free_block_ptr) {
+        arena_free_node_t* free_block = *free_block_ptr;
+        size_t original_block_size = free_block->size;
+
+        /*
+         * Validate accounting before modifying the free-list node.
+         * This guarantees that removing and later restoring block_size
+         * cannot overflow free_list_size.
+         */
+        if (arena->free_list_size < original_block_size) {
+            if (lock_mutex)
+                ol_mutex_unlock(&arena->mutex);
+            return NULL;
+        }
+
+        ol_arena_split_free_block(free_block, total_size);
+
+        bool was_split = free_block->size < original_block_size;
+
+        block = (void*)free_block;
+        block_size = free_block->size;
+        *free_block_ptr = free_block->next;
+        from_free_list = true;
+
+        if (arena->free_list_size >= block_size)
+            arena->free_list_size -= block_size;
+        else
+            arena->free_list_size = 0;
+
+        /* A split leaves one remainder node in the free list. */
+        /* Removing a whole node decreases the count; a split keeps
+         * one remainder node in the free list, so the count is unchanged. */
+        if (!was_split && arena->header->free_blocks > 0)
+            arena->header->free_blocks--;
+    } else {
+        block = (char*)arena->memory_pool + previous_used_size;
+        arena->header->used_size += total_size;
+    }
+
+    uintptr_t first_user = (uintptr_t)block + sizeof(alloc_header_t);
+    if (first_user > UINTPTR_MAX - (alignment - 1)) {
+        /* This should be unreachable for a valid mapped arena; fail safely. */
+        if (from_free_list) {
+            arena_free_node_t* node = (arena_free_node_t*)block;
+            node->size = block_size;
+            node->next = arena->free_list;
+            arena->free_list = node;
+            arena->free_list_size += block_size;
+            arena->header->free_blocks++;
+        } else {
+            /* Bump allocation is at the tail; restore its previous position. */
+            arena->header->used_size = previous_used_size;
+        }
+        if (lock_mutex)
+            ol_mutex_unlock(&arena->mutex);
+        return NULL;
+    }
+    uintptr_t user_addr =
+        (first_user + alignment - 1) & ~(uintptr_t)(alignment - 1);
+    alloc_header_t* header =
+        (alloc_header_t*)(user_addr - sizeof(alloc_header_t));
+    size_t block_offset = (size_t)((uintptr_t)header - (uintptr_t)block);
+
+    if (block_offset > block_size ||
+        sizeof(*header) > block_size - block_offset ||
+        size > block_size - block_offset - sizeof(*header) ||
+        16 > block_size - block_offset - sizeof(*header) - size) {
+        /* Return the block to the free list rather than exposing bad metadata. */
+        if (from_free_list) {
+            arena_free_node_t* node = (arena_free_node_t*)block;
+            node->size = block_size;
+            node->next = arena->free_list;
+            arena->free_list = node;
+            arena->free_list_size += block_size;
+            arena->header->free_blocks++;
+        } else {
+            /* Bump allocation is at the tail; restore its previous position. */
+            arena->header->used_size = previous_used_size;
+        }
+        if (lock_mutex)
+            ol_mutex_unlock(&arena->mutex);
+        return NULL;
+    }
+
+    header->size = size;
+    header->block_size = block_size;
+    header->block_offset = block_offset;
+    header->magic = ALLOC_MAGIC;
+    memset(header->guard_start, GUARD_PATTERN, sizeof(header->guard_start));
+    memset((void*)(user_addr + size), GUARD_PATTERN, 16);
+
+    arena->header->allocated_blocks++;
+    arena->total_allocations++;
+    if (arena->header->used_size > arena->header->peak_usage)
+        arena->header->peak_usage = arena->header->used_size;
+
+    if (lock_mutex)
+        ol_mutex_unlock(&arena->mutex);
+    return (void*)user_addr;
 }
 
 /* ==================== Public API Implementation ==================== */
@@ -506,89 +824,147 @@ static int ol_arena_expand_pool(ol_arena_t* arena, size_t additional_size) {
  * @note Default size is 4MB. Actual allocated size is page-aligned.
  */
 ol_arena_t* ol_arena_create(size_t size, bool is_shared) {
+    const size_t page_size = (size_t)OL_PAGE_SIZE;
+
+    if (page_size == 0) {
+        return NULL;
+    }
+
     if (size == 0) {
-        size = 4 * 1024 * 1024; /* Default 4MB */
+        size = 4 * 1024 * 1024;
     }
 
-    /* Ensure size is multiple of page size */
-    size = OL_ALIGN_TO_PAGE(size);
+    /*
+     * Safe page alignment for requested pool size.
+     */
+    if (size > SIZE_MAX - (page_size - 1)) {
+        return NULL;
+    }
 
-    /* Calculate total size including header */
-    size_t total_size = sizeof(arena_header_t) + size;
+    size = ((size + page_size - 1) / page_size) * page_size;
 
-    /* Allocate memory from OS */
+    /*
+     * Safe page alignment for the arena header.
+     */
+    const size_t header_size = sizeof(arena_header_t);
+
+    if (header_size > SIZE_MAX - (page_size - 1)) {
+        return NULL;
+    }
+
+    const size_t header_span =
+        ((header_size + page_size - 1) / page_size) * page_size;
+
+    if (size > SIZE_MAX - header_span) {
+        return NULL;
+    }
+
+    const size_t total_size = header_span + size;
+
+    if (total_size > SIZE_MAX - (2 * page_size)) {
+        return NULL;
+    }
+
+    const size_t mapping_size = total_size + (2 * page_size);
+
+    void* mapping = NULL;
+    void* memory = NULL;
+
 #if defined(_WIN32)
-    void* memory = VirtualAlloc(
-        NULL, total_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!memory) {
+
+    /*
+     * Reserve the complete mapping as inaccessible.
+     * Commit the middle arena region as read/write.
+     */
+    mapping = VirtualAlloc(NULL, mapping_size, MEM_RESERVE, PAGE_NOACCESS);
+
+    if (!mapping) {
         return NULL;
     }
+
+    memory = (char*)mapping + page_size;
+
+    void* committed =
+        VirtualAlloc(memory, total_size, MEM_COMMIT, PAGE_READWRITE);
+
+    if (committed != memory) {
+        VirtualFree(mapping, 0, MEM_RELEASE);
+        return NULL;
+    }
+
 #else
-    void* memory = mmap(NULL,
-                        total_size,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS,
-                        -1,
-                        0);
-    if (memory == MAP_FAILED) {
+
+    mapping =
+        mmap(NULL, mapping_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (mapping == MAP_FAILED) {
         return NULL;
     }
+
+    memory = (char*)mapping + page_size;
+
+    if (mprotect(memory, total_size, PROT_READ | PROT_WRITE) != 0) {
+        munmap(mapping, mapping_size);
+        return NULL;
+    }
+
 #endif
 
-    /* Initialize arena structure */
     ol_arena_t* arena = (ol_arena_t*)calloc(1, sizeof(ol_arena_t));
+
     if (!arena) {
 #if defined(_WIN32)
-        VirtualFree(memory, 0, MEM_RELEASE);
+        VirtualFree(mapping, 0, MEM_RELEASE);
 #else
-        munmap(memory, total_size);
+        munmap(mapping, mapping_size);
 #endif
         return NULL;
     }
 
-    /* Initialize header in memory region */
+    arena->backing_mapping = mapping;
+    arena->backing_mapping_size = mapping_size;
+
     arena->header = (arena_header_t*)memory;
+
     arena->header->total_size = total_size;
     arena->header->used_size = 0;
     arena->header->allocated_blocks = 0;
     arena->header->free_blocks = 0;
     arena->header->peak_usage = 0;
     arena->header->is_shared = is_shared;
-    arena->header->owner_pid = 0; /* Set by process */
+    arena->header->owner_pid = 0;
+
     memset(arena->header->guard_pattern, GUARD_PATTERN, 64);
 
-    /* Set up memory pool (after header) */
-    arena->memory_pool = (char*)memory + sizeof(arena_header_t);
+    arena->memory_pool = (char*)memory + header_span;
     arena->pool_size = size;
 
-    /* Initialize free list */
     arena->free_list = NULL;
     arena->free_list_size = 0;
 
-    /* Initialize statistics */
     arena->total_allocations = 0;
     arena->total_frees = 0;
     arena->expansion_count = 0;
 
-    /* Initialize mutex for thread safety */
     if (ol_mutex_init(&arena->mutex) != OL_SUCCESS) {
         free(arena);
+
 #if defined(_WIN32)
-        VirtualFree(memory, 0, MEM_RELEASE);
+        VirtualFree(mapping, 0, MEM_RELEASE);
 #else
-        munmap(memory, total_size);
+        munmap(mapping, mapping_size);
 #endif
         return NULL;
     }
 
-    /* Initialize guard pages */
     if (ol_arena_init_guards(arena) != OL_SUCCESS) {
         ol_mutex_destroy(&arena->mutex);
         free(arena);
+
 #if defined(_WIN32)
-        VirtualFree(memory, 0, MEM_RELEASE);
+        VirtualFree(mapping, 0, MEM_RELEASE);
 #else
-        munmap(memory, total_size);
+        munmap(mapping, mapping_size);
 #endif
         return NULL;
     }
@@ -610,26 +986,83 @@ ol_arena_t* ol_arena_create(size_t size, bool is_shared) {
  * @note Safe to call with NULL (no-op).
  */
 void ol_arena_destroy(ol_arena_t* arena) {
-    if (!arena)
+    if (!arena) {
         return;
-
-    /* Destroy guard pages */
-    ol_arena_destroy_guards(arena);
-
-    /* Free allocated memory from OS */
-    if (arena->header) {
-#if defined(_WIN32)
-        VirtualFree(arena->header, 0, MEM_RELEASE);
-#else
-        munmap(arena->header, arena->header->total_size);
-#endif
-        arena->header = NULL;
     }
 
-    /* Destroy mutex */
-    ol_mutex_destroy(&arena->mutex);
+    /*
+     * Sub-arena teardown remains independent from root mapping release.
+     */
+    if (arena->is_subarena) {
+        ol_arena_t* parent = arena->parent;
+        void* backing = arena->backing_allocation;
 
-    /* Free arena structure */
+        ol_mutex_lock(&arena->mutex);
+
+        if (arena->destroying || arena->child_count != 0) {
+            ol_mutex_unlock(&arena->mutex);
+            return;
+        }
+
+        arena->destroying = true;
+        ol_mutex_unlock(&arena->mutex);
+
+        (void)ol_arena_destroy_guards(arena);
+        ol_mutex_destroy(&arena->mutex);
+        free(arena);
+
+        /*
+         * Keep the parent pinned until the backing allocation is returned.
+         */
+        if (parent && backing) {
+            ol_arena_free(parent, backing);
+
+            ol_mutex_lock(&parent->mutex);
+
+            if (parent->child_count > 0) {
+                parent->child_count--;
+            }
+
+            ol_mutex_unlock(&parent->mutex);
+        }
+
+        return;
+    }
+
+    /*
+     * Root teardown cannot invalidate storage still owned by children.
+     */
+    ol_mutex_lock(&arena->mutex);
+
+    if (!arena->header || !arena->backing_mapping || arena->destroying ||
+        arena->child_count != 0 || arena->pending_child_count != 0) {
+        ol_mutex_unlock(&arena->mutex);
+        return;
+    }
+
+    arena->destroying = true;
+
+    void* mapping = arena->backing_mapping;
+    size_t mapping_size = arena->backing_mapping_size;
+
+    arena->backing_mapping = NULL;
+    arena->backing_mapping_size = 0;
+
+    arena->header = NULL;
+    arena->memory_pool = NULL;
+    arena->pool_size = 0;
+
+    ol_mutex_unlock(&arena->mutex);
+
+    (void)ol_arena_destroy_guards(arena);
+
+#if defined(_WIN32)
+    VirtualFree(mapping, 0, MEM_RELEASE);
+#else
+    munmap(mapping, mapping_size);
+#endif
+
+    ol_mutex_destroy(&arena->mutex);
     free(arena);
 }
 
@@ -649,129 +1082,13 @@ void ol_arena_destroy(ol_arena_t* arena) {
  * @note Thread-safe (uses mutex). Returns 8-byte aligned memory.
  */
 void* ol_arena_alloc(ol_arena_t* arena, size_t size) {
-    if (!arena || size == 0) {
-        return NULL;
-    }
-
-    ol_mutex_lock(&arena->mutex);
-
-    /* Align size to 8 bytes */
-    size = (size + 7) & ~7;
-
-    /* Add header and guard overhead */
-    size_t total_size =
-        sizeof(alloc_header_t) + size + 16; /* +16 for end guard */
-
-    /* Check if we need to expand arena */
-    size_t available = arena->pool_size - arena->header->used_size;
-    if (available < total_size) {
-        if (ol_arena_expand(arena, total_size - available + OL_PAGE_SIZE * 4) !=
-            OL_SUCCESS) {
-            ol_mutex_unlock(&arena->mutex);
-            return NULL;
-        }
-    }
-
-    /* Try free list first */
-    arena_free_node_t** free_block_ptr =
-        ol_arena_find_free_block(arena, total_size);
-    void* block = NULL;
-
-    if (free_block_ptr && *free_block_ptr) {
-        /* Use free block from free list */
-        arena_free_node_t* free_block = *free_block_ptr;
-        block = (void*)free_block;
-
-        /* Split if block is larger than needed */
-        ol_arena_split_free_block(free_block, total_size);
-
-        /* Remove from free list */
-        *free_block_ptr = free_block->next;
-        arena->free_list_size -= free_block->size;
-        arena->header->free_blocks--;
-    } else {
-        /* Bump allocation from pool (common case) */
-        block = (char*)arena->memory_pool + arena->header->used_size;
-        arena->header->used_size += total_size;
-    }
-
-    /* Initialize allocation header */
-    alloc_header_t* header = (alloc_header_t*)block;
-    header->size = size;
-    header->magic = ALLOC_MAGIC;
-    memset(header->guard_start, GUARD_PATTERN, 16);
-
-    /* Add end guard pattern after user data */
-    uint8_t* end_guard = (uint8_t*)block + sizeof(alloc_header_t) + size;
-    memset(end_guard, GUARD_PATTERN, 16);
-
-    /* Get user pointer (after header) */
-    void* user_ptr = (char*)block + sizeof(alloc_header_t);
-
-    /* Update statistics */
-    arena->header->allocated_blocks++;
-    arena->total_allocations++;
-
-    if (arena->header->used_size > arena->header->peak_usage) {
-        arena->header->peak_usage = arena->header->used_size;
-    }
-
-    ol_mutex_unlock(&arena->mutex);
-
-    return user_ptr;
+    return ol_arena_alloc_internal(arena, 8, size, true);
 }
 
-/**
- * @brief Allocate aligned memory from arena
- * 
- * @param arena Arena to allocate from
- * @param alignment Alignment requirement (must be power of 2)
- * @param size Size to allocate in bytes
- * @return void* Allocated memory, NULL on failure
- * 
- * @details Similar to ol_arena_alloc but with custom alignment.
- * Stores offset from original allocation in header for correct freeing.
- * 
- * @note Uses more memory due to alignment padding. Max padding is alignment-1 bytes.
- */
 void* ol_arena_alloc_aligned(ol_arena_t* arena, size_t alignment, size_t size) {
-    if (!arena || size == 0 || alignment == 0) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0)
         return NULL;
-    }
-
-    /* Ensure alignment is power of 2 */
-    if ((alignment & (alignment - 1)) != 0) {
-        return NULL;
-    }
-
-    /* Calculate total size with alignment overhead */
-    size_t header_size = sizeof(alloc_header_t) + 16; /* +16 for end guard */
-    size_t total_size = header_size + size + alignment - 1;
-
-    /* Allocate unaligned block */
-    void* unaligned_block = ol_arena_alloc(arena, total_size);
-    if (!unaligned_block) {
-        return NULL;
-    }
-
-    /* Calculate aligned address */
-    uintptr_t unaligned_addr = (uintptr_t)unaligned_block;
-    uintptr_t aligned_addr =
-        (unaligned_addr + alignment - 1) & ~(alignment - 1);
-
-    /* Check if we need to adjust for header */
-    if (aligned_addr - unaligned_addr < header_size) {
-        aligned_addr += alignment;
-    }
-
-    /* Get header pointer (stored before aligned address) */
-    alloc_header_t* header = (alloc_header_t*)(aligned_addr - header_size);
-
-    /* Store offset in size field (lower 32 bits = size, upper 32 bits = offset) */
-    header->size = size | ((aligned_addr - unaligned_addr) << 32);
-
-    /* Return aligned user pointer */
-    return (void*)aligned_addr;
+    return ol_arena_alloc_internal(arena, alignment, size, true);
 }
 
 /**
@@ -791,71 +1108,82 @@ void* ol_arena_alloc_aligned(ol_arena_t* arena, size_t alignment, size_t size) {
  *       Memory becomes available for future allocations.
  */
 void ol_arena_free(ol_arena_t* arena, void* ptr) {
-    if (!arena || !ptr) {
+    if (!arena || !ptr)
+        return;
+
+    ol_mutex_lock(&arena->mutex);
+    if (!arena->header || !arena->memory_pool || arena->destroying) {
+        ol_mutex_unlock(&arena->mutex);
         return;
     }
 
-    /* Ownership validation: reject pointers that do not belong to this arena.
-     * Freeing a pointer from a different arena would read garbage from the
-     * supposed header, potentially corrupting the free list and causing
-     * undefined behavior. This is a common bug in multi-actor / multi-arena
-     * setups where a message allocated in arena A is mistakenly freed into
-     * arena B.
-     *
-     * If the pointer is out of range we return silently. In debug builds
-     * this would be an assertion failure; in release builds we prefer to
-     * leak rather than corrupt. */
-    {
-        uintptr_t addr = (uintptr_t)ptr;
-        uintptr_t pool_base = (uintptr_t)arena->memory_pool;
-        uintptr_t pool_end = pool_base + arena->pool_size;
-        if (addr < pool_base || addr >= pool_end) {
-            return; /* Not our pointer */
+    uintptr_t pool_base = (uintptr_t)arena->memory_pool;
+    uintptr_t user_addr = (uintptr_t)ptr;
+    if (user_addr < pool_base || user_addr - pool_base >= arena->pool_size ||
+        user_addr - pool_base < sizeof(alloc_header_t)) {
+        ol_mutex_unlock(&arena->mutex);
+        return;
+    }
+
+    alloc_header_t* header =
+        (alloc_header_t*)(user_addr - sizeof(alloc_header_t));
+    if (ol_arena_validate_allocation(header) != OL_SUCCESS ||
+        header->block_offset > user_addr - pool_base ||
+        header->block_offset > header->block_size ||
+        sizeof(*header) > header->block_size - header->block_offset ||
+        header->size >
+            header->block_size - header->block_offset - sizeof(*header) ||
+        16 > header->block_size - header->block_offset - sizeof(*header) -
+                 header->size) {
+        ol_mutex_unlock(&arena->mutex);
+        return;
+    }
+
+    uintptr_t block_addr = (uintptr_t)header - header->block_offset;
+    if (block_addr < pool_base || block_addr - pool_base > arena->pool_size ||
+        header->block_size >
+            arena->pool_size - (size_t)(block_addr - pool_base) ||
+        header->block_offset > header->block_size ||
+        sizeof(*header) > header->block_size - header->block_offset ||
+        header->size >
+            header->block_size - header->block_offset - sizeof(*header) ||
+        16 > header->block_size - header->block_offset - sizeof(*header) -
+                 header->size) {
+        ol_mutex_unlock(&arena->mutex);
+        return;
+    }
+
+    /* Validate the trailing guard before returning the block to the free list. */
+    const uint8_t* end_guard = (const uint8_t*)ptr + header->size;
+    for (size_t i = 0; i < 16; ++i) {
+        if (end_guard[i] != GUARD_PATTERN) {
+            ol_mutex_unlock(&arena->mutex);
+            return;
         }
     }
 
-    ol_mutex_lock(&arena->mutex);
-
-    /* Get allocation header (before user pointer) */
-    alloc_header_t* header =
-        (alloc_header_t*)((char*)ptr - sizeof(alloc_header_t));
-
-    /* Validate allocation */
-    if (ol_arena_validate_allocation(header) != OL_SUCCESS) {
+    size_t block_size = header->block_size;
+    if (block_size > SIZE_MAX - arena->free_list_size) {
+        /* Refuse the free rather than corrupt free-list accounting. */
         ol_mutex_unlock(&arena->mutex);
-        return; /* Corrupted or invalid allocation */
+        return;
     }
 
-    /* Extract size and alignment offset from header */
-    size_t size = header->size & 0xFFFFFFFF;
-    size_t offset = header->size >> 32;
-
-    /* Calculate actual block start (accounting for alignment padding) */
-    void* block_start = (char*)header - offset;
-    size_t block_size = sizeof(alloc_header_t) + size + 16;
-    if (offset > 0) {
-        block_size += offset;
-    }
-
-    /* Clear magic to prevent reuse of freed memory */
     header->magic = 0;
 
-    /* Add to free list */
-    arena_free_node_t* free_node = (arena_free_node_t*)block_start;
+    arena_free_node_t* free_node = (arena_free_node_t*)block_addr;
     free_node->size = block_size;
     free_node->next = arena->free_list;
     arena->free_list = free_node;
-
-    /* Update statistics */
-    arena->header->allocated_blocks--;
-    arena->header->free_blocks++;
     arena->free_list_size += block_size;
+
+    if (arena->header->allocated_blocks > 0)
+        arena->header->allocated_blocks--;
+    arena->header->free_blocks++;
     arena->total_frees++;
 
-    /* Coalesce free blocks periodically to reduce fragmentation */
-    if (arena->header->free_blocks > 16) {
+    if (arena->header->free_blocks > 16)
         ol_arena_coalesce_free_blocks(arena);
-    }
 
     ol_mutex_unlock(&arena->mutex);
 }
@@ -880,17 +1208,20 @@ void ol_arena_reset(ol_arena_t* arena) {
 
     ol_mutex_lock(&arena->mutex);
 
-    /* Reset memory pool usage */
+    if (!arena->header || !arena->memory_pool || arena->destroying ||
+        arena->child_count != 0 || arena->pending_child_count != 0) {
+        ol_mutex_unlock(&arena->mutex);
+        return;
+    }
+
+    /* Reset invalidates prior allocations and erases stale allocation headers. */
+    memset(arena->memory_pool, 0, arena->pool_size);
     arena->header->used_size = 0;
     arena->header->allocated_blocks = 0;
     arena->header->free_blocks = 0;
     arena->header->peak_usage = 0;
-
-    /* Clear free list */
     arena->free_list = NULL;
     arena->free_list_size = 0;
-
-    /* Reset statistics */
     arena->total_allocations = 0;
     arena->total_frees = 0;
 
@@ -910,6 +1241,11 @@ int ol_arena_get_stats(const ol_arena_t* arena, ol_arena_stats_t* stats) {
     }
 
     ol_mutex_lock((ol_mutex_t*)&arena->mutex);
+
+    if (!arena->header || arena->destroying) {
+        ol_mutex_unlock((ol_mutex_t*)&arena->mutex);
+        return OL_ERROR;
+    }
 
     stats->total_size = arena->pool_size;
     stats->used_size = arena->header->used_size;
@@ -934,11 +1270,18 @@ bool ol_arena_contains(const ol_arena_t* arena, const void* ptr) {
         return false;
     }
 
-    uintptr_t addr = (uintptr_t)ptr;
-    uintptr_t pool_start = (uintptr_t)arena->memory_pool;
-    uintptr_t pool_end = pool_start + arena->pool_size;
-
-    return (addr >= pool_start && addr < pool_end);
+    ol_mutex_lock((ol_mutex_t*)&arena->mutex);
+    bool contains = false;
+    if (arena->memory_pool && !arena->destroying) {
+        uintptr_t addr = (uintptr_t)ptr;
+        uintptr_t pool_start = (uintptr_t)arena->memory_pool;
+        if (pool_start <= UINTPTR_MAX - arena->pool_size) {
+            uintptr_t pool_end = pool_start + arena->pool_size;
+            contains = addr >= pool_start && addr < pool_end;
+        }
+    }
+    ol_mutex_unlock((ol_mutex_t*)&arena->mutex);
+    return contains;
 }
 
 /**
@@ -950,7 +1293,13 @@ bool ol_arena_contains(const ol_arena_t* arena, const void* ptr) {
 size_t ol_arena_total_size(const ol_arena_t* arena) {
     if (!arena)
         return 0;
-    return arena->pool_size;
+
+    size_t total = 0;
+    ol_mutex_lock((ol_mutex_t*)&arena->mutex);
+    if (arena->header && !arena->destroying)
+        total = arena->pool_size;
+    ol_mutex_unlock((ol_mutex_t*)&arena->mutex);
+    return total;
 }
 
 /**
@@ -963,9 +1312,10 @@ size_t ol_arena_used_size(const ol_arena_t* arena) {
     if (!arena)
         return 0;
 
-    size_t used;
+    size_t used = 0;
     ol_mutex_lock((ol_mutex_t*)&arena->mutex);
-    used = arena->header->used_size;
+    if (arena->header && !arena->destroying)
+        used = arena->header->used_size;
     ol_mutex_unlock((ol_mutex_t*)&arena->mutex);
 
     return used;
@@ -981,14 +1331,37 @@ size_t ol_arena_used_size(const ol_arena_t* arena) {
  * @note Thread-safe wrapper around internal expansion function.
  */
 int ol_arena_expand(ol_arena_t* arena, size_t additional_size) {
-    if (!arena || additional_size == 0) {
+    if (!arena || additional_size == 0 || arena->is_subarena) {
         return OL_ERROR;
     }
 
     ol_mutex_lock(&arena->mutex);
 
-    /* Align to page size */
-    additional_size = OL_ALIGN_TO_PAGE(additional_size);
+    /* Check lifecycle and relocation pins under the arena mutex. */
+    if (!arena->header || arena->destroying || arena->child_count != 0 ||
+        arena->pending_child_count != 0) {
+        ol_mutex_unlock(&arena->mutex);
+        return OL_ERROR;
+    }
+
+    /* Align to page size without overflowing. */
+    size_t page_size = (size_t)OL_PAGE_SIZE;
+    if (page_size == 0) {
+        ol_mutex_unlock(&arena->mutex);
+        return OL_ERROR;
+    }
+
+    size_t remainder = additional_size % page_size;
+    if (remainder != 0) {
+        size_t padding = page_size - remainder;
+
+        if (additional_size > SIZE_MAX - padding) {
+            ol_mutex_unlock(&arena->mutex);
+            return OL_ERROR;
+        }
+
+        additional_size += padding;
+    }
 
     int result = ol_arena_expand_pool(arena, additional_size);
 
@@ -1011,34 +1384,94 @@ int ol_arena_expand(ol_arena_t* arena, size_t additional_size) {
  *       invalidates all sub-arenas.
  */
 ol_arena_t* ol_arena_create_sub(ol_arena_t* parent, size_t size) {
-    if (!parent) {
+    if (!parent || size == 0 || size > SIZE_MAX - sizeof(arena_header_t))
+        return NULL;
+
+    /*
+     * Keep the parent mutex held across backing allocation and pin
+     * conversion. This permits expansion while preventing relocation
+     * between allocation and activation of the child pin.
+     */
+    ol_mutex_lock(&parent->mutex);
+
+    if (!parent->header || parent->destroying) {
+        ol_mutex_unlock(&parent->mutex);
         return NULL;
     }
 
-    /* Allocate sub-arena structure from parent arena */
-    void* sub_pool = ol_arena_alloc(parent, sizeof(ol_arena_t) + size);
-    if (!sub_pool) {
+    parent->pending_child_count++;
+
+    /*
+     * The mutex is already held. The allocation function must leave
+     * it held on every exit path.
+     *
+     * Expansion remains possible while child_count is zero.
+     */
+    void* backing = ol_arena_alloc_internal(
+        parent, 8, sizeof(arena_header_t) + size, false);
+
+    if (!backing) {
+        if (parent->pending_child_count > 0)
+            parent->pending_child_count--;
+
+        ol_mutex_unlock(&parent->mutex);
         return NULL;
     }
 
-    /* Initialize sub-arena structure */
-    ol_arena_t* sub_arena = (ol_arena_t*)sub_pool;
-    sub_arena->header = NULL; /* Sub-arena shares parent's header */
-    sub_arena->memory_pool = (char*)sub_pool + sizeof(ol_arena_t);
+    /*
+     * Atomically convert pending to active while the parent mutex
+     * remains held. Relocation is blocked after this point.
+     */
+    if (parent->pending_child_count > 0)
+        parent->pending_child_count--;
+
+    parent->child_count++;
+
+    ol_mutex_unlock(&parent->mutex);
+
+    ol_arena_t* sub_arena = (ol_arena_t*)calloc(1, sizeof(*sub_arena));
+    if (!sub_arena) {
+        ol_arena_free(parent, backing);
+        ol_mutex_lock(&parent->mutex);
+        if (parent->child_count > 0)
+            parent->child_count--;
+        ol_mutex_unlock(&parent->mutex);
+        return NULL;
+    }
+
+    sub_arena->header = (arena_header_t*)backing;
+    sub_arena->memory_pool = (char*)backing + sizeof(arena_header_t);
     sub_arena->pool_size = size;
     sub_arena->free_list = NULL;
     sub_arena->free_list_size = 0;
     sub_arena->guard_before = NULL;
     sub_arena->guard_after = NULL;
     sub_arena->guard_size = 0;
+    sub_arena->is_subarena = true;
+    sub_arena->parent = parent;
+    sub_arena->backing_allocation = backing;
+    sub_arena->child_count = 0;
 
-    /* Use parent's mutex for synchronization (shared) */
-    sub_arena->mutex = parent->mutex;
+    sub_arena->header->total_size = sizeof(arena_header_t) + size;
+    sub_arena->header->used_size = 0;
+    sub_arena->header->allocated_blocks = 0;
+    sub_arena->header->free_blocks = 0;
+    sub_arena->header->peak_usage = 0;
+    sub_arena->header->is_shared = false;
+    sub_arena->header->owner_pid = 0;
+    memset(sub_arena->header->guard_pattern,
+           GUARD_PATTERN,
+           sizeof(sub_arena->header->guard_pattern));
 
-    /* Initialize statistics */
-    sub_arena->total_allocations = 0;
-    sub_arena->total_frees = 0;
-    sub_arena->expansion_count = 0;
+    if (ol_mutex_init(&sub_arena->mutex) != OL_SUCCESS) {
+        free(sub_arena);
+        ol_arena_free(parent, backing);
+        ol_mutex_lock(&parent->mutex);
+        if (parent->child_count > 0)
+            parent->child_count--;
+        ol_mutex_unlock(&parent->mutex);
+        return NULL;
+    }
 
     return sub_arena;
 }
@@ -1050,7 +1483,13 @@ ol_arena_t* ol_arena_create_sub(ol_arena_t* parent, size_t size) {
  * @return bool true if arena is shared, false otherwise
  */
 bool ol_arena_is_shared(const ol_arena_t* arena) {
-    if (!arena || !arena->header)
+    if (!arena)
         return false;
-    return arena->header->is_shared;
+
+    bool shared = false;
+    ol_mutex_lock((ol_mutex_t*)&arena->mutex);
+    if (arena->header && !arena->destroying)
+        shared = arena->header->is_shared;
+    ol_mutex_unlock((ol_mutex_t*)&arena->mutex);
+    return shared;
 }
