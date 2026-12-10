@@ -147,7 +147,27 @@ size_t ol_process_monitor_count(const ol_process_t* process);
 /* ==================== Links and Monitors ==================== */
 
 int ol_process_link(ol_process_t* process1, ol_process_t* process2);
+/**
+ * @brief Monitor the termination of a target process.
+ *
+ * Registers a monitor relationship from the monitoring process to the
+ * target process and returns a unique monitor reference.
+ *
+ * @param[in] monitor Process registering the monitor.
+ * @param[in] target Process whose termination is monitored.
+ * @return A unique monitor reference on success, or 0 on failure.
+ */
 ol_pid_t ol_process_monitor(ol_process_t* monitor, ol_process_t* target);
+/**
+ * @brief Remove an ordinary bidirectional link between two processes.
+ *
+ * Removes the link from both processes. Monitor relationships are
+ * independent and are not removed by this operation.
+ *
+ * @param[in] process1 First process in the link.
+ * @param[in] process2 Second process in the link.
+ * @return OL_SUCCESS if the link is removed, or OL_ERROR otherwise.
+ */
 int ol_process_unlink(ol_process_t* process1, ol_process_t* process2);
 
 /* ==================== Messaging ==================== */

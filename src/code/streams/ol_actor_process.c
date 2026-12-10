@@ -2,25 +2,25 @@
  * @file ol_actor_process.c
  * @brief Complete process management with Erlang/OTP-style isolation
  * @version 1.2.0
- * 
+ *
  * @details Implements isolated processes similar to Erlang/OTP BEAM VM.
  * Each process has its own memory arena, execution context, mailbox, and
  * can be linked/monitored. Supports supervision trees and "let it crash"
  * philosophy with automatic restarts.
- * 
+ *
  * Architecture highlights:
  * - Global process registry for PID lookup
  * - Mailbox with serialized message passing
  * - Process linking and monitoring
  * - Exit signal propagation
  * - Green thread integration
- * 
+ *
  * Process isolation guarantees:
  * 1. Memory isolation (separate arenas)
  * 2. Fault isolation (crashes don't propagate)
  * 3. Message isolation (serialized transfer)
  * 4. Execution isolation (green threads)
- * 
+ *
  * @author OverLab Group
  * @date 2026
  */
@@ -90,7 +90,7 @@
 
 /**
  * @brief Mailbox entry for process messages
- * 
+ *
  * @details Messages in the mailbox are stored as serialized messages
  * with sender information and timestamp.
  */
@@ -103,7 +103,7 @@ typedef struct mailbox_entry {
 
 /**
  * @brief Process link entry
- * 
+ *
  * @details Represents a link to another process, either bidirectional
  * (link) or unidirectional (monitor).
  */
@@ -115,7 +115,7 @@ typedef struct process_link {
 
 /**
  * @brief Exit information for crashed/terminated processes
- * 
+ *
  * @details Captures information about why a process exited,
  * used for exit notifications and supervision decisions.
  */
@@ -128,7 +128,7 @@ typedef struct exit_info {
 
 /**
  * @brief Main process structure
- * 
+ *
  * @details Contains all state for a process instance. This is the
  * internal representation that backs the opaque ol_process_t.
  */
@@ -199,6 +199,15 @@ static ol_hashmap_t* g_process_registry = NULL;
 /* Mutex for protecting global registry */
 static ol_mutex_t g_registry_mutex;
 
+/*
+ * Serializes one-time registry initialization.
+ *
+ * The registry is intentionally never destroyed during runtime, so this
+ * atomic flag protects only initialization and publication of the registry
+ * pointer and its mutex.
+ */
+static atomic_flag g_registry_init_lock = ATOMIC_FLAG_INIT;
+
 /* Next PID to assign (starts from 1000 to avoid confusion with system PIDs) */
 static uint64_t g_next_pid = 1000;
 
@@ -219,9 +228,9 @@ static __thread ol_process_t* g_current_process = NULL;
 
 /**
  * @brief Generate unique process ID
- * 
+ *
  * @return ol_pid_t New unique process ID
- * 
+ *
  * @note Thread-safe. PIDs start from 1000 and increment.
  *       Wraps around after UINT64_MAX back to 1000.
  */
@@ -240,9 +249,9 @@ static ol_pid_t ol_process_generate_pid(void) {
 
 /**
  * @brief Generate unique monitor reference
- * 
+ *
  * @return uint64_t New unique monitor reference
- * 
+ *
  * @note Thread-safe. References start from 1 and increment.
  */
 static uint64_t ol_process_generate_monitor_ref(void) {
@@ -255,36 +264,52 @@ static uint64_t ol_process_generate_monitor_ref(void) {
 
 /**
  * @brief Initialize global process registry
- * 
+ *
  * @return int OL_SUCCESS on success, OL_ERROR on failure
- * 
+ *
  * @note Called automatically on first process creation.
  *       Thread-safe via double-checked locking pattern.
  */
 static int ol_process_init_registry(void) {
+    while (atomic_flag_test_and_set_explicit(&g_registry_init_lock,
+                                             memory_order_acquire)) {
+        /* Initialization is short; wait for the initializing thread. */
+    }
+
     if (g_process_registry) {
-        return OL_SUCCESS; /* Already initialized */
+        atomic_flag_clear_explicit(&g_registry_init_lock, memory_order_release);
+        return OL_SUCCESS;
     }
 
     if (ol_mutex_init(&g_registry_mutex) != OL_SUCCESS) {
+        atomic_flag_clear_explicit(&g_registry_init_lock, memory_order_release);
         return OL_ERROR;
     }
 
-    g_process_registry = ol_hashmap_create(1024, NULL);
-    if (!g_process_registry) {
+    ol_hashmap_t* registry = ol_hashmap_create(1024, NULL);
+    if (!registry) {
         ol_mutex_destroy(&g_registry_mutex);
+        atomic_flag_clear_explicit(&g_registry_init_lock, memory_order_release);
         return OL_ERROR;
     }
+
+    /*
+     * Publish the initialized registry only after its mutex and hashmap
+     * are fully constructed.
+     */
+    g_process_registry = registry;
+
+    atomic_flag_clear_explicit(&g_registry_init_lock, memory_order_release);
 
     return OL_SUCCESS;
 }
 
 /**
  * @brief Register process in global registry
- * 
+ *
  * @param process Process to register
  * @return int OL_SUCCESS on success, OL_ERROR on failure
- * 
+ *
  * @note Thread-safe. Fails if PID already exists (shouldn't happen).
  */
 static int ol_process_register(ol_process_t* process) {
@@ -314,9 +339,9 @@ static int ol_process_register(ol_process_t* process) {
 
 /**
  * @brief Unregister process from global registry
- * 
+ *
  * @param process Process to unregister
- * 
+ *
  * @note Thread-safe. Safe to call even if process not registered.
  */
 static void ol_process_unregister(ol_process_t* process) {
@@ -331,10 +356,10 @@ static void ol_process_unregister(ol_process_t* process) {
 
 /**
  * @brief Find process by PID
- * 
+ *
  * @param pid Process ID to find
  * @return ol_process_t* Found process or NULL if not found
- * 
+ *
  * @note Thread-safe. Returns NULL if PID not found or registry not initialized.
  */
 static ol_process_t* ol_process_find_by_pid(ol_pid_t pid) {
@@ -352,11 +377,11 @@ static ol_process_t* ol_process_find_by_pid(ol_pid_t pid) {
 
 /**
  * @brief Create default process name
- * 
+ *
  * @param buffer Buffer to store name
  * @param size Buffer size
  * @param prefix Name prefix (can be NULL)
- * 
+ *
  * @note Generates names like "process.1", "process.2", etc.
  *       Thread-safe for counter increment.
  */
@@ -376,9 +401,9 @@ ol_process_create_default_name(char* buffer, size_t size, const char* prefix) {
 
 /**
  * @brief Process trampoline function (runs in green thread)
- * 
+ *
  * @param arg Process instance (cast from void*)
- * 
+ *
  * @details This is the entry point for process execution in green threads.
  * It sets up the execution environment and runs the main process loop.
  */
@@ -480,37 +505,88 @@ static void ol_process_trampoline(void* arg) {
             &process->state, OL_PROCESS_DONE, memory_order_release);
     }
 
-    /* NOTE(v1.3.2): do NOT destroy the green thread from within
-     * it. The driver thread destroys it after we yield back. Touching
-     * process->green_thread here would race with the driver. */
+    /*
+     * NOTE(v1.3.2): do NOT destroy the green thread from within
+     * it. The driver thread destroys it after we yield back.
+     * Touching process->green_thread here would race with the driver.
+     */
 
-    /* Notify all linked processes about our exit */
-    for (size_t i = 0; i < process->link_count; i++) {
-        process_link_t* link = &process->links[i];
-        ol_process_t* linked = ol_process_find_by_pid(link->pid);
+    /*
+     * Snapshot linked PIDs while the process state lock is held.
+     * Exit callbacks must never run while this lock is held because
+     * callbacks may re-enter process APIs.
+     */
+    size_t linked_count = process->link_count;
+    ol_pid_t* linked_pids = NULL;
 
-        if (linked && linked->exit_handler) {
-            linked->exit_handler(linked,
-                                 process->pid,
-                                 process->exit_info.reason,
-                                 process->exit_info.data);
+    if (linked_count > 0 && linked_count <= SIZE_MAX / sizeof(*linked_pids)) {
+        linked_pids = malloc(linked_count * sizeof(*linked_pids));
+
+        if (linked_pids) {
+            for (size_t i = 0; i < linked_count; i++) {
+                linked_pids[i] = process->links[i].pid;
+            }
+        } else {
+            linked_count = 0;
         }
+    } else {
+        linked_count = 0;
     }
+
+    ol_exit_reason_t exit_reason =
+        atomic_load_explicit(&process->exit_info.reason, memory_order_acquire);
+    void* exit_data = process->exit_info.data;
+    ol_pid_t exiting_pid = process->pid;
 
     /* Clear thread-local current process */
     g_current_process = NULL;
 
     ol_mutex_unlock(&process->state_mutex);
+
+    /*
+     * Resolve handlers and invoke callbacks outside the exiting
+     * process's state lock.
+     *
+     * Handler and user_data are snapshotted under the target's
+     * state_mutex. The callback itself runs without that mutex.
+     */
+    for (size_t i = 0; i < linked_count; i++) {
+        ol_process_t* linked = ol_process_find_by_pid(linked_pids[i]);
+
+        if (!linked) {
+            continue;
+        }
+
+        ol_exit_handler_fn handler = NULL;
+        void* handler_data = NULL;
+
+        ol_mutex_lock(&linked->state_mutex);
+        handler = linked->exit_handler;
+        handler_data = linked->exit_handler_data;
+        ol_mutex_unlock(&linked->state_mutex);
+
+        if (handler) {
+            handler(linked, exiting_pid, exit_reason, exit_data);
+
+            /*
+             * The public callback signature does not include handler_data.
+             * Keep the snapshot to make its synchronized read explicit.
+             */
+            (void)handler_data;
+        }
+    }
+
+    free(linked_pids);
 }
 
 /**
  * @brief Send exit signal to process
- * 
+ *
  * @param process Process to signal
  * @param reason Exit reason
  * @param exit_data Exit data (can be NULL)
  * @param exit_data_size Exit data size (0 if no data)
- * 
+ *
  * @note Sets exit information and transitions process to terminal state.
  *       Wakes up any waiting threads.
  */
@@ -574,13 +650,13 @@ static void ol_process_send_exit(ol_process_t* process,
 
 /**
  * @brief Add link to process
- * 
+ *
  * @param process Process to add link to
  * @param pid Linked process ID
  * @param is_monitor Whether this is a monitor link (true) or bidirectional link (false)
  * @param ref Monitor reference (0 for bidirectional links)
  * @return int OL_SUCCESS on success, OL_ERROR on failure
- * 
+ *
  * @note Handles array resizing if needed. Checks for duplicate links.
  */
 static int ol_process_add_link(ol_process_t* process,
@@ -591,41 +667,61 @@ static int ol_process_add_link(ol_process_t* process,
         return OL_ERROR;
     }
 
-    /* Check for duplicate link */
+    if (ol_mutex_lock(&process->state_mutex) != OL_SUCCESS) {
+        return OL_ERROR;
+    }
+
+    int result = OL_ERROR;
+
     for (size_t i = 0; i < process->link_count; i++) {
         if (process->links[i].pid == pid) {
-            return OL_SUCCESS; /* Already linked */
+            result = OL_SUCCESS;
+            goto cleanup;
         }
     }
 
-    /* Ensure capacity (resize if needed) */
     if (process->link_count >= process->link_capacity) {
-        size_t new_capacity = process->link_capacity * 2;
-        if (new_capacity < 8)
-            new_capacity = 8;
+        size_t new_capacity = process->link_capacity;
 
-        process_link_t* new_links = (process_link_t*)realloc(
-            process->links, new_capacity * sizeof(process_link_t));
+        if (new_capacity == 0) {
+            new_capacity = 8;
+        } else {
+            if (new_capacity > SIZE_MAX / 2) {
+                goto cleanup;
+            }
+            new_capacity *= 2;
+        }
+
+        if (new_capacity > SIZE_MAX / sizeof(process_link_t)) {
+            goto cleanup;
+        }
+
+        process_link_t* new_links =
+            realloc(process->links, new_capacity * sizeof(process_link_t));
+
         if (!new_links) {
-            return OL_ERROR;
+            goto cleanup;
         }
 
         process->links = new_links;
         process->link_capacity = new_capacity;
     }
 
-    /* Add link to array */
     process_link_t* link = &process->links[process->link_count++];
     link->pid = pid;
     link->is_monitor = is_monitor;
     link->ref = ref;
 
-    return OL_SUCCESS;
+    result = OL_SUCCESS;
+
+cleanup:
+    ol_mutex_unlock(&process->state_mutex);
+    return result;
 }
 
 /**
  * @brief Remove link from process
- * 
+ *
  * @param process Process to remove link from
  * @param pid Process ID to unlink
  * @return int OL_SUCCESS on success, OL_ERROR on failure (not found)
@@ -635,28 +731,36 @@ static int ol_process_remove_link(ol_process_t* process, ol_pid_t pid) {
         return OL_ERROR;
     }
 
+    if (ol_mutex_lock(&process->state_mutex) != OL_SUCCESS) {
+        return OL_ERROR;
+    }
+
+    int result = OL_ERROR;
+
     for (size_t i = 0; i < process->link_count; i++) {
         if (process->links[i].pid == pid) {
-            /* Shift remaining links left to fill gap */
             for (size_t j = i; j < process->link_count - 1; j++) {
                 process->links[j] = process->links[j + 1];
             }
+
             process->link_count--;
-            return OL_SUCCESS;
+            result = OL_SUCCESS;
+            break;
         }
     }
 
-    return OL_ERROR; /* Link not found */
+    ol_mutex_unlock(&process->state_mutex);
+    return result;
 }
 
 /**
  * @brief Add monitor to process
- * 
+ *
  * @param process Process being monitored
  * @param monitor_pid Monitoring process ID
  * @param ref Monitor reference (unique ID)
  * @return int OL_SUCCESS on success, OL_ERROR on failure
- * 
+ *
  * @note Monitors are stored separately from bidirectional links.
  */
 static int ol_process_add_monitor(ol_process_t* process,
@@ -666,34 +770,55 @@ static int ol_process_add_monitor(ol_process_t* process,
         return OL_ERROR;
     }
 
-    /* Ensure capacity */
-    if (process->monitor_count >= process->monitor_capacity) {
-        size_t new_capacity = process->monitor_capacity * 2;
-        if (new_capacity < 8)
-            new_capacity = 8;
+    if (ol_mutex_lock(&process->state_mutex) != OL_SUCCESS) {
+        return OL_ERROR;
+    }
 
-        process_link_t* new_monitors = (process_link_t*)realloc(
-            process->monitors, new_capacity * sizeof(process_link_t));
+    int result = OL_ERROR;
+
+    if (process->monitor_count >= process->monitor_capacity) {
+        size_t new_capacity = process->monitor_capacity;
+
+        if (new_capacity == 0) {
+            new_capacity = 8;
+        } else {
+            if (new_capacity > SIZE_MAX / 2) {
+                goto cleanup;
+            }
+            new_capacity *= 2;
+        }
+
+        if (new_capacity > SIZE_MAX / sizeof(process_link_t)) {
+            goto cleanup;
+        }
+
+        process_link_t* new_monitors =
+            realloc(process->monitors, new_capacity * sizeof(process_link_t));
+
         if (!new_monitors) {
-            return OL_ERROR;
+            goto cleanup;
         }
 
         process->monitors = new_monitors;
         process->monitor_capacity = new_capacity;
     }
 
-    /* Add monitor to array */
     process_link_t* monitor = &process->monitors[process->monitor_count++];
+
     monitor->pid = monitor_pid;
     monitor->is_monitor = true;
     monitor->ref = ref;
 
-    return OL_SUCCESS;
+    result = OL_SUCCESS;
+
+cleanup:
+    ol_mutex_unlock(&process->state_mutex);
+    return result;
 }
 
 /**
  * @brief Remove monitor from process
- * 
+ *
  * @param process Process being monitored
  * @param ref Monitor reference to remove
  * @return int OL_SUCCESS on success, OL_ERROR on failure (not found)
@@ -703,30 +828,45 @@ static int ol_process_remove_monitor(ol_process_t* process, uint64_t ref) {
         return OL_ERROR;
     }
 
+    if (ol_mutex_lock(&process->state_mutex) != OL_SUCCESS) {
+        return OL_ERROR;
+    }
+
+    int result = OL_ERROR;
+
     for (size_t i = 0; i < process->monitor_count; i++) {
         if (process->monitors[i].ref == ref) {
-            /* Shift remaining monitors left */
             for (size_t j = i; j < process->monitor_count - 1; j++) {
                 process->monitors[j] = process->monitors[j + 1];
             }
+
             process->monitor_count--;
-            return OL_SUCCESS;
+            result = OL_SUCCESS;
+            break;
         }
     }
 
-    return OL_ERROR; /* Monitor not found */
+    ol_mutex_unlock(&process->state_mutex);
+    return result;
 }
 
 /**
  * @brief Clean up process resources
- * 
+ *
  * @param process Process to clean up
- * 
+ *
  * @note Called during process destruction. Frees all allocated resources.
  */
 static void ol_process_cleanup(ol_process_t* process) {
     if (!process)
         return;
+
+    /*
+     * Remove the process from the registry before releasing its resources.
+     * This prevents new PID lookups from discovering a process that has
+     * already entered cleanup.
+     */
+    ol_process_unregister(process);
 
     /* Clear mailbox (free all messages) */
     ol_mutex_lock(&process->mailbox_mutex);
@@ -763,23 +903,20 @@ static void ol_process_cleanup(ol_process_t* process) {
     if (process->arena) {
         ol_arena_destroy(process->arena);
     }
-
-    /* Unregister from global registry */
-    ol_process_unregister(process);
 }
 
 /* ==================== Public API Implementation ==================== */
 
 /**
  * @brief Create a new process with full isolation
- * 
+ *
  * @param entry Entry function to execute
  * @param arg Argument passed to entry function
  * @param parent Parent process (NULL for root)
  * @param flags Process flags
  * @param arena_size Size of memory arena (0 for default)
  * @return ol_process_t* New process or NULL on failure
- * 
+ *
  * @details Creates a fully initialized process with all necessary
  * resources. The process starts in NEW state and needs to be
  * started (via green thread) to begin execution.
@@ -941,10 +1078,10 @@ ol_process_t* ol_process_create(ol_process_entry_fn entry,
 
 /**
  * @brief Destroy a process and all its resources
- * 
+ *
  * @param process Process to destroy
  * @param reason Exit reason to report
- * 
+ *
  * @details Performs graceful shutdown with timeout. Notifies linked
  * processes and cleans up all resources.
  */
@@ -992,7 +1129,7 @@ void ol_process_destroy(ol_process_t* process, ol_exit_reason_t reason) {
 
 /**
  * @brief Get process PID
- * 
+ *
  * @param process Process instance
  * @return ol_pid_t Process ID, 0 if process is NULL
  */
@@ -1002,7 +1139,7 @@ ol_pid_t ol_process_pid(const ol_process_t* process) {
 
 /**
  * @brief Get process state
- * 
+ *
  * @param process Process instance
  * @return ol_process_state_t Current state
  */
@@ -1020,7 +1157,7 @@ ol_process_state_t ol_process_state(const ol_process_t* process) {
 
 /**
  * @brief Get process exit reason
- * 
+ *
  * @param process Process instance
  * @return ol_exit_reason_t Exit reason if terminated
  */
@@ -1038,100 +1175,318 @@ ol_exit_reason_t ol_process_exit_reason(const ol_process_t* process) {
 
 /**
  * @brief Link two processes (monitor each other)
- * 
+ *
  * @param process1 First process
  * @param process2 Second process
  * @return int OL_SUCCESS on success, OL_ERROR on error
- * 
+ *
  * @note Cannot link a process to itself.
  */
 int ol_process_link(ol_process_t* process1, ol_process_t* process2) {
-    if (!process1 || !process2) {
+    if (!process1 || !process2 || process1->pid == process2->pid) {
         return OL_ERROR;
     }
 
-    if (process1->pid == process2->pid) {
-        return OL_ERROR; /* Cannot link to self */
-    }
+    /* Acquire both locks in a stable PID order to avoid deadlock. */
+    ol_process_t* first = (process1->pid < process2->pid) ? process1 : process2;
+    ol_process_t* second = (first == process1) ? process2 : process1;
 
-    /* Link process1 to process2 */
-    if (ol_process_add_link(process1, process2->pid, false, 0) != OL_SUCCESS) {
+    if (ol_mutex_lock(&first->state_mutex) != OL_SUCCESS) {
         return OL_ERROR;
     }
 
-    /* Link process2 to process1 */
-    if (ol_process_add_link(process2, process1->pid, false, 0) != OL_SUCCESS) {
-        /* Rollback first link */
-        ol_process_remove_link(process1, process2->pid);
+    if (ol_mutex_lock(&second->state_mutex) != OL_SUCCESS) {
+        ol_mutex_unlock(&first->state_mutex);
         return OL_ERROR;
     }
 
-    return OL_SUCCESS;
+    int result = OL_ERROR;
+    bool process1_has_link = false;
+    bool process2_has_link = false;
+
+    for (size_t i = 0; i < process1->link_count; i++) {
+        if (process1->links[i].pid == process2->pid &&
+            !process1->links[i].is_monitor && process1->links[i].ref == 0) {
+            process1_has_link = true;
+            break;
+        }
+    }
+
+    for (size_t i = 0; i < process2->link_count; i++) {
+        if (process2->links[i].pid == process1->pid &&
+            !process2->links[i].is_monitor && process2->links[i].ref == 0) {
+            process2_has_link = true;
+            break;
+        }
+    }
+
+    /* Idempotent only when both sides already contain the link. */
+    if (process1_has_link || process2_has_link) {
+        result =
+            (process1_has_link && process2_has_link) ? OL_SUCCESS : OL_ERROR;
+        goto cleanup;
+    }
+
+    /* Reserve process1's link capacity. */
+    if (process1->link_count >= process1->link_capacity) {
+        size_t new_capacity = process1->link_capacity;
+
+        if (new_capacity == 0) {
+            new_capacity = 8;
+        } else {
+            if (new_capacity > SIZE_MAX / 2) {
+                goto cleanup;
+            }
+            new_capacity *= 2;
+        }
+
+        if (new_capacity > SIZE_MAX / sizeof(process_link_t)) {
+            goto cleanup;
+        }
+
+        process_link_t* new_links =
+            realloc(process1->links, new_capacity * sizeof(process_link_t));
+
+        if (!new_links) {
+            goto cleanup;
+        }
+
+        process1->links = new_links;
+        process1->link_capacity = new_capacity;
+    }
+
+    /* Reserve process2's link capacity. */
+    if (process2->link_count >= process2->link_capacity) {
+        size_t new_capacity = process2->link_capacity;
+
+        if (new_capacity == 0) {
+            new_capacity = 8;
+        } else {
+            if (new_capacity > SIZE_MAX / 2) {
+                goto cleanup;
+            }
+            new_capacity *= 2;
+        }
+
+        if (new_capacity > SIZE_MAX / sizeof(process_link_t)) {
+            goto cleanup;
+        }
+
+        process_link_t* new_links =
+            realloc(process2->links, new_capacity * sizeof(process_link_t));
+
+        if (!new_links) {
+            goto cleanup;
+        }
+
+        process2->links = new_links;
+        process2->link_capacity = new_capacity;
+    }
+
+    /* Both capacities are available: commit the two-sided link. */
+    process1->links[process1->link_count].pid = process2->pid;
+    process1->links[process1->link_count].is_monitor = false;
+    process1->links[process1->link_count].ref = 0;
+    process1->link_count++;
+
+    process2->links[process2->link_count].pid = process1->pid;
+    process2->links[process2->link_count].is_monitor = false;
+    process2->links[process2->link_count].ref = 0;
+    process2->link_count++;
+
+    result = OL_SUCCESS;
+
+cleanup:
+    ol_mutex_unlock(&second->state_mutex);
+    ol_mutex_unlock(&first->state_mutex);
+    return result;
 }
 
-/**
- * @brief Monitor a process (one-way monitoring)
- * 
- * @param monitor Monitoring process
- * @param target Process to monitor
- * @return ol_pid_t Monitor reference ID
- * 
- * @note Cannot monitor self. Returns 0 on error.
- */
 ol_pid_t ol_process_monitor(ol_process_t* monitor, ol_process_t* target) {
-    if (!monitor || !target) {
+    if (!monitor || !target || monitor->pid == target->pid) {
         return 0;
     }
 
-    if (monitor->pid == target->pid) {
-        return 0; /* Cannot monitor self */
+    /* Acquire both locks in a stable PID order to avoid deadlock. */
+    ol_process_t* first = (monitor->pid < target->pid) ? monitor : target;
+    ol_process_t* second = (first == monitor) ? target : monitor;
+
+    if (ol_mutex_lock(&first->state_mutex) != OL_SUCCESS) {
+        return 0;
     }
 
+    if (ol_mutex_lock(&second->state_mutex) != OL_SUCCESS) {
+        ol_mutex_unlock(&first->state_mutex);
+        return 0;
+    }
+
+    ol_pid_t result = 0;
     uint64_t ref = ol_process_generate_monitor_ref();
 
-    /* Add monitor to target's monitor list */
-    if (ol_process_add_monitor(target, monitor->pid, ref) != OL_SUCCESS) {
-        return 0;
+    /* Check the generated reference and the corresponding PID entries. */
+    for (size_t i = 0; i < target->monitor_count; i++) {
+        if (target->monitors[i].ref == ref) {
+            goto cleanup;
+        }
     }
 
-    /* Add link from monitor to target (as monitor type) */
-    if (ol_process_add_link(monitor, target->pid, true, ref) != OL_SUCCESS) {
-        /* Rollback monitor */
-        ol_process_remove_monitor(target, ref);
-        return 0;
+    for (size_t i = 0; i < monitor->link_count; i++) {
+        if (monitor->links[i].is_monitor && monitor->links[i].ref == ref) {
+            goto cleanup;
+        }
     }
 
-    return ref;
+    /* Reserve target's monitor array. */
+    if (target->monitor_count >= target->monitor_capacity) {
+        size_t new_capacity = target->monitor_capacity;
+
+        if (new_capacity == 0) {
+            new_capacity = 8;
+        } else {
+            if (new_capacity > SIZE_MAX / 2) {
+                goto cleanup;
+            }
+            new_capacity *= 2;
+        }
+
+        if (new_capacity > SIZE_MAX / sizeof(process_link_t)) {
+            goto cleanup;
+        }
+
+        process_link_t* new_monitors =
+            realloc(target->monitors, new_capacity * sizeof(process_link_t));
+
+        if (!new_monitors) {
+            goto cleanup;
+        }
+
+        target->monitors = new_monitors;
+        target->monitor_capacity = new_capacity;
+    }
+
+    /* Reserve monitor's link array. */
+    if (monitor->link_count >= monitor->link_capacity) {
+        size_t new_capacity = monitor->link_capacity;
+
+        if (new_capacity == 0) {
+            new_capacity = 8;
+        } else {
+            if (new_capacity > SIZE_MAX / 2) {
+                goto cleanup;
+            }
+            new_capacity *= 2;
+        }
+
+        if (new_capacity > SIZE_MAX / sizeof(process_link_t)) {
+            goto cleanup;
+        }
+
+        process_link_t* new_links =
+            realloc(monitor->links, new_capacity * sizeof(process_link_t));
+
+        if (!new_links) {
+            goto cleanup;
+        }
+
+        monitor->links = new_links;
+        monitor->link_capacity = new_capacity;
+    }
+
+    /* Both capacities are available: commit the monitor relationship. */
+    target->monitors[target->monitor_count].pid = monitor->pid;
+    target->monitors[target->monitor_count].is_monitor = true;
+    target->monitors[target->monitor_count].ref = ref;
+    target->monitor_count++;
+
+    monitor->links[monitor->link_count].pid = target->pid;
+    monitor->links[monitor->link_count].is_monitor = true;
+    monitor->links[monitor->link_count].ref = ref;
+    monitor->link_count++;
+
+    result = ref;
+
+cleanup:
+    ol_mutex_unlock(&second->state_mutex);
+    ol_mutex_unlock(&first->state_mutex);
+    return result;
 }
 
-/**
- * @brief Unlink processes
- * 
- * @param process1 First process
- * @param process2 Second process
- * @return int OL_SUCCESS on success, OL_ERROR on error
- */
 int ol_process_unlink(ol_process_t* process1, ol_process_t* process2) {
-    if (!process1 || !process2) {
+    if (!process1 || !process2 || process1->pid == process2->pid) {
         return OL_ERROR;
     }
 
-    int result1 = ol_process_remove_link(process1, process2->pid);
-    int result2 = ol_process_remove_link(process2, process1->pid);
+    /* Acquire both locks in a stable PID order to avoid deadlock. */
+    ol_process_t* first = (process1->pid < process2->pid) ? process1 : process2;
+    ol_process_t* second = (first == process1) ? process2 : process1;
 
-    return (result1 == OL_SUCCESS && result2 == OL_SUCCESS) ? OL_SUCCESS
-                                                            : OL_ERROR;
+    if (ol_mutex_lock(&first->state_mutex) != OL_SUCCESS) {
+        return OL_ERROR;
+    }
+
+    if (ol_mutex_lock(&second->state_mutex) != OL_SUCCESS) {
+        ol_mutex_unlock(&first->state_mutex);
+        return OL_ERROR;
+    }
+
+    int result = OL_ERROR;
+    size_t process1_link_index = SIZE_MAX;
+    size_t process2_link_index = SIZE_MAX;
+
+    /* Find only ordinary bidirectional links; monitors are independent. */
+    for (size_t i = 0; i < process1->link_count; i++) {
+        if (process1->links[i].pid == process2->pid &&
+            !process1->links[i].is_monitor && process1->links[i].ref == 0) {
+            process1_link_index = i;
+            break;
+        }
+    }
+
+    for (size_t i = 0; i < process2->link_count; i++) {
+        if (process2->links[i].pid == process1->pid &&
+            !process2->links[i].is_monitor && process2->links[i].ref == 0) {
+            process2_link_index = i;
+            break;
+        }
+    }
+
+    /*
+     * Do not partially unlink if one side is missing its counterpart.
+     * This preserves the bidirectional relationship invariant.
+     */
+    if (process1_link_index == SIZE_MAX || process2_link_index == SIZE_MAX) {
+        goto cleanup;
+    }
+
+    /* Remove process1's link record. */
+    for (size_t i = process1_link_index + 1; i < process1->link_count; i++) {
+        process1->links[i - 1] = process1->links[i];
+    }
+    process1->link_count--;
+
+    /* Remove process2's corresponding link record. */
+    for (size_t i = process2_link_index + 1; i < process2->link_count; i++) {
+        process2->links[i - 1] = process2->links[i];
+    }
+    process2->link_count--;
+
+    result = OL_SUCCESS;
+
+cleanup:
+    ol_mutex_unlock(&second->state_mutex);
+    ol_mutex_unlock(&first->state_mutex);
+    return result;
 }
 
 /**
  * @brief Send a message to process
- * 
+ *
  * @param process Target process
  * @param data Message data
  * @param size Message size
  * @param sender_pid Sender PID (0 for anonymous)
  * @return int OL_SUCCESS on success, OL_ERROR on error
- * 
+ *
  * @details Serializes message and adds to target's mailbox.
  * Wakes up receiving process if it's waiting.
  */
@@ -1217,14 +1572,14 @@ int ol_process_send(ol_process_t* process,
 
 /**
  * @brief Receive a message with timeout
- * 
+ *
  * @param process Process to receive for
  * @param out_data Output data pointer
  * @param out_size Output size pointer
  * @param out_sender Output sender PID
  * @param timeout_ms Timeout in milliseconds
  * @return int 1 on success, 0 on timeout, -1 on error
- * 
+ *
  * @details Blocks waiting for message with optional timeout.
  * Deserializes message and returns to caller.
  */
@@ -1326,7 +1681,7 @@ int ol_process_recv(ol_process_t* process,
 
 /**
  * @brief Set process exit handler
- * 
+ *
  * @param process Process to set handler for
  * @param handler Exit handler function
  * @param user_data User data passed to handler
@@ -1345,7 +1700,7 @@ void ol_process_set_exit_handler(ol_process_t* process,
 
 /**
  * @brief Get process memory arena
- * 
+ *
  * @param process Process instance
  * @return ol_arena_t* Memory arena
  */
@@ -1355,7 +1710,7 @@ ol_arena_t* ol_process_arena(const ol_process_t* process) {
 
 /**
  * @brief Get process green thread
- * 
+ *
  * @param process Process instance
  * @return ol_gt_t* Green thread
  */
@@ -1365,7 +1720,7 @@ ol_gt_t* ol_process_green_thread(const ol_process_t* process) {
 
 /**
  * @brief Get parent process
- * 
+ *
  * @param process Process instance
  * @return ol_process_t* Parent process
  */
@@ -1375,7 +1730,7 @@ ol_process_t* ol_process_parent(const ol_process_t* process) {
 
 /**
  * @brief Check if process is alive
- * 
+ *
  * @param process Process instance
  * @return bool True if alive
  */
@@ -1395,7 +1750,7 @@ bool ol_process_is_alive(const ol_process_t* process) {
 
 /**
  * @brief Crash a process with specific reason
- * 
+ *
  * @param process Process to crash
  * @param reason Exit reason
  * @param exit_data Exit data
@@ -1411,20 +1766,42 @@ void ol_process_crash(ol_process_t* process,
 
 /**
  * @brief Get number of linked processes
- * 
+ *
  * @param process Process instance
  * @return size_t Number of linked processes
  */
 size_t ol_process_link_count(const ol_process_t* process) {
-    return process ? process->link_count : 0;
+    if (!process) {
+        return 0;
+    }
+
+    if (ol_mutex_lock((ol_mutex_t*)&process->state_mutex) != OL_SUCCESS) {
+        return 0;
+    }
+
+    size_t count = process->link_count;
+    ol_mutex_unlock((ol_mutex_t*)&process->state_mutex);
+
+    return count;
 }
 
 /**
  * @brief Get number of monitoring processes
- * 
+ *
  * @param process Process instance
  * @return size_t Number of monitors
  */
 size_t ol_process_monitor_count(const ol_process_t* process) {
-    return process ? process->monitor_count : 0;
+    if (!process) {
+        return 0;
+    }
+
+    if (ol_mutex_lock((ol_mutex_t*)&process->state_mutex) != OL_SUCCESS) {
+        return 0;
+    }
+
+    size_t count = process->monitor_count;
+    ol_mutex_unlock((ol_mutex_t*)&process->state_mutex);
+
+    return count;
 }
