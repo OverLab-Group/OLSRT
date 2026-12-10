@@ -177,11 +177,6 @@ static const size_t OL_MAX_STACK_SIZE = 8 * 1024 * 1024;
 static size_t OL_PAGE_SIZE = 4096;
 
 /**
- * @brief Cache line padding for false sharing avoidance
- */
-static const size_t OL_CACHE_LINE_PADDING = OL_CACHE_LINE_SIZE;
-
-/**
  * @brief Preemption time slice default (10ms)
  */
 static const uint64_t OL_DEFAULT_PREEMPTION_SLICE_NS = 10 * 1000 * 1000;
@@ -229,8 +224,6 @@ static OL_ALIGNED(OL_CACHE_LINE_SIZE)
 #define OL_STATS_ADD(ptr, val)                                                 \
     __atomic_fetch_add((ptr), (val), __ATOMIC_RELAXED)
 
-static atomic_uintptr_t g_scheduler_list_head = 0;
-
 /**
  * @brief Global statistics
  * @note Updated atomically
@@ -264,7 +257,6 @@ static atomic_int g_last_error = OL_GT_SUCCESS;
 #define OL_GT_LOCAL __thread
 #endif
 
-
 /* v1.3.4: asm context switches are invisible to ASan/TSan.
  * ASan tracks shadow memory per stack and thinks the current stack
  * is unchanged across a yield; TSan tracks thread identity in TLS
@@ -294,10 +286,7 @@ static OL_GT_LOCAL uintptr_t g_gt_driver_ctx[64];
  * across the yield. TLS is addressed via %fs:offset, which the
  * kernel preserves per-thread across setjmp/longjmp/context switch.
  * Every read goes to memory, so no stale register can appear. */
-static OL_GT_LOCAL volatile int g_sched_completed = 0;
-static OL_GT_LOCAL ol_gt_t* g_sched_last = NULL;
-
-
+static OL_GT_LOCAL atomic_int g_sched_completed = 0;
 /* v1.3.4 fix: current green thread, stored in TLS so that both
  * the driver loop and ol_yield_impl can read it without relying
  * on caller-saved registers surviving a context switch. */
@@ -703,7 +692,6 @@ static OL_FORCE_INLINE void ol_ctx_make_aarch64(ol_ctx_aarch64_t* ctx,
 }
 #endif /* OL_ARCH_AARCH64 */
 
-
 /**
  * @brief Save ARM context (assembly)
  */
@@ -800,7 +788,6 @@ static OL_FORCE_INLINE void ol_ctx_make_arm(ol_ctx_arm_t* ctx,
     ctx->r4 = (uintptr_t)arg;
 }
 #endif /* OL_ARCH_ARM */
-
 
 #endif /* OL_PLATFORM_POSIX */
 
@@ -1441,6 +1428,7 @@ static OL_NO_INLINE int ol_gt_scheduler_init_thread_local(void) {
 
     /* Initialize scheduler */
     memset(g_thread_scheduler, 0, sizeof(ol_gt_scheduler_t));
+    atomic_init(&g_thread_scheduler->live_green_threads, 0);
 
     /* Initialize work-stealing queues for each priority */
     for (int i = 0; i < 5; i++) {
@@ -1500,40 +1488,6 @@ static OL_NO_INLINE int ol_gt_scheduler_init_thread_local(void) {
 /**
  * @brief Work-stealing function
  */
-static OL_NO_INLINE void* ol_gt_work_steal(void) {
-    if (!g_thread_scheduler || !g_thread_scheduler->work_stealing_enabled) {
-        return NULL;
-    }
-
-    /* Try to steal from other schedulers */
-    uintptr_t head =
-        atomic_load_explicit(&g_scheduler_list_head, memory_order_acquire);
-    ol_gt_scheduler_t* other = (ol_gt_scheduler_t*)head;
-
-    while (other) {
-        if (other != g_thread_scheduler) {
-            /* Try all priority levels (highest first) */
-            for (int priority = OL_GT_PRIORITY_REALTIME;
-                 priority >= OL_GT_PRIORITY_IDLE;
-                 priority--) {
-                void* task =
-                    ol_work_stealing_queue_steal(&other->queues[priority]);
-                if (task) {
-                    /* Update statistics */
-                    OL_STATS_ADD(&g_global_stats.work_stolen, 1);
-                    if (g_thread_scheduler->statistics_enabled) {
-                        OL_STATS_ADD(
-                            &g_thread_scheduler->global_stats.work_stolen, 1);
-                    }
-                    return task;
-                }
-            }
-        }
-        other = other->next;
-    }
-
-    return NULL;
-}
 
 /**
  * @brief Hybrid scheduler - check for preemption
@@ -1571,35 +1525,47 @@ static OL_FORCE_INLINE bool ol_gt_should_preempt(void) {
     return false;
 }
 
-/**
- * @brief Select next thread to run based on priority
- */
-static OL_NO_INLINE ol_gt_t* ol_gt_scheduler_select_next(void) {
-    if (!g_thread_scheduler) {
-        return NULL;
+/* Descriptor pins keep queued/dispatch raw pointers valid. Scheduler shutdown
+ * is refused while any descriptor exists because its stack pool is the owner. */
+static OL_FORCE_INLINE void ol_gt_retain_internal(ol_gt_t* gt) {
+    atomic_fetch_add_explicit(&gt->ref_count, 1, memory_order_relaxed);
+}
+static void ol_gt_release_internal(ol_gt_t* gt) {
+    if (!gt ||
+        atomic_fetch_sub_explicit(&gt->ref_count, 1, memory_order_acq_rel) != 1)
+        return;
+    ol_gt_scheduler_t* owner = gt->owner_scheduler;
+    if (gt->stack_base && owner) {
+        ol_stack_pool_free(&owner->stack_pool, gt->stack_base, gt->stack_size);
+        gt->stack_base = NULL;
     }
-
-    /* Try to get task from work-stealing queues (highest priority first) */
-    for (int priority = OL_GT_PRIORITY_REALTIME;
-         priority >= OL_GT_PRIORITY_IDLE;
-         priority--) {
-        /* First try local queue */
-        void* task =
-            ol_work_stealing_queue_pop(&g_thread_scheduler->queues[priority]);
-        if (task) {
-            return (ol_gt_t*)task;
-        }
-
-        /* If work stealing enabled, try to steal */
-        if (g_thread_scheduler->work_stealing_enabled) {
-            task = ol_gt_work_steal();
-            if (task) {
-                return (ol_gt_t*)task;
-            }
-        }
+#if OL_PLATFORM_WINDOWS
+    if (gt->fiber) {
+        DeleteFiber(gt->fiber);
+        gt->fiber = NULL;
     }
-
-    return NULL;
+#endif
+    ol_numa_free(gt, sizeof(ol_gt_t));
+    if (owner)
+        atomic_fetch_sub_explicit(
+            &owner->live_green_threads, 1, memory_order_release);
+}
+static OL_FORCE_INLINE bool ol_gt_enqueue_retained(ol_gt_scheduler_t* scheduler,
+                                                   int priority,
+                                                   ol_gt_t* gt) {
+    if (!scheduler || !gt || priority < 0 || priority >= 5)
+        return false;
+    ol_gt_retain_internal(gt);
+    if (!ol_work_stealing_queue_push(&scheduler->queues[priority], gt)) {
+        /*
+         * The queue pin was acquired above, while the caller still owns
+         * the public reference. Undo only this pin: this cannot be the
+         * final reference, so avoid invoking the final-release helper.
+         */
+        atomic_fetch_sub_explicit(&gt->ref_count, 1, memory_order_acq_rel);
+        return false;
+    }
+    return true;
 }
 
 /* ==================== Original API Implementation ==================== */
@@ -1676,6 +1642,13 @@ int ol_gt_scheduler_init(void) {
  */
 void ol_gt_scheduler_shutdown(void) {
     if (!g_thread_scheduler) {
+        return;
+    }
+    if (atomic_load_explicit(&g_thread_scheduler->live_green_threads,
+                             memory_order_acquire) != 0) {
+        atomic_store_explicit(
+            &g_last_error, OL_GT_ERROR_INTERNAL, memory_order_relaxed);
+        /* Fail closed: descriptors and queue pins still depend on this scheduler. */
         return;
     }
 
@@ -1766,6 +1739,11 @@ static ol_gt_t* ol_gt_create_lazy(ol_gt_entry_fn entry,
 
     /* Initialize structure */
     memset(gt, 0, sizeof(*gt));
+    atomic_init(&gt->ref_count, 1); /* public handle */
+    gt->owner_scheduler = g_thread_scheduler;
+    if (gt->owner_scheduler)
+        atomic_fetch_add_explicit(
+            &gt->owner_scheduler->live_green_threads, 1, memory_order_relaxed);
 
     /* Set basic fields */
     atomic_init(&gt->state, OL_GT_STATE_LAZY);
@@ -1938,7 +1916,7 @@ ol_gt_spawn_ex(ol_gt_entry_fn entry, void* arg, const ol_gt_config_t* config) {
 
         size_t stack_size = config ? config->stack_size : 0;
         if (ol_gt_materialize(gt, stack_size) != 0) {
-            ol_numa_free(gt, sizeof(ol_gt_t));
+            ol_gt_release_internal(gt);
             return NULL;
         }
     }
@@ -1952,7 +1930,12 @@ ol_gt_spawn_ex(ol_gt_entry_fn entry, void* arg, const ol_gt_config_t* config) {
         if (priority > 4)
             priority = 4;
 
-        ol_work_stealing_queue_push(&g_thread_scheduler->queues[priority], gt);
+        if (!ol_gt_enqueue_retained(g_thread_scheduler, priority, gt)) {
+            atomic_store_explicit(
+                &g_last_error, OL_GT_ERROR_INTERNAL, memory_order_relaxed);
+            ol_gt_release_internal(gt);
+            return NULL;
+        }
     }
 
     /* Update statistics */
@@ -2019,8 +2002,14 @@ int ol_gt_resume(ol_gt_t* gt) {
     /* Update state */
     atomic_store_explicit(&gt->state, OL_GT_STATE_READY, memory_order_release);
 
-    /* Add to scheduler queue */
-    ol_work_stealing_queue_push(&g_thread_scheduler->queues[gt->priority], gt);
+    /* Queue pin protects the raw descriptor until consumed. */
+    if (!ol_gt_enqueue_retained(g_thread_scheduler, (int)gt->priority, gt)) {
+        atomic_store_explicit(
+            &gt->state, OL_GT_STATE_WAITING, memory_order_release);
+        atomic_store_explicit(
+            &g_last_error, OL_GT_ERROR_INTERNAL, memory_order_relaxed);
+        return -1;
+    }
 
     /* Update statistics */
     OL_STATS_ADD(&g_global_stats.context_switches, 1);
@@ -2073,12 +2062,16 @@ void ol_gt_yield(void) {
     ol_gt_state_t s =
         atomic_load_explicit(&current->state, memory_order_acquire);
     if (s == OL_GT_STATE_DONE || s == OL_GT_STATE_CANCELED) {
-        atomic_fetch_add_explicit(&g_sched_completed, 1, memory_order_release);
+        atomic_fetch_add_explicit(&g_sched_completed, 1, memory_order_relaxed);
     } else if (s == OL_GT_STATE_RUNNING) {
         atomic_store_explicit(
             &current->state, OL_GT_STATE_READY, memory_order_release);
-        ol_work_stealing_queue_push(
-            &g_thread_scheduler->queues[current->priority], current);
+        if (!ol_gt_enqueue_retained(
+                g_thread_scheduler, (int)current->priority, current)) {
+            /* Avoid READY state when queue insertion failed. */
+            atomic_store_explicit(
+                &current->state, OL_GT_STATE_RUNNING, memory_order_release);
+        }
     }
 
 #if OL_HAS_ASAN_FIBER
@@ -2160,43 +2153,42 @@ int ol_gt_join(ol_gt_t* gt) {
  * @see ol_gt_spawn, ol_gt_cancel, ol_gt_join
  */
 void ol_gt_destroy(ol_gt_t* gt) {
-    if (!gt) {
+    if (!gt)
         return;
-    }
-
-    /* Cancel if still running */
-    if (atomic_load_explicit(&gt->state, memory_order_acquire) !=
-            OL_GT_STATE_DONE &&
-        atomic_load_explicit(&gt->state, memory_order_acquire) !=
-            OL_GT_STATE_CANCELED) {
+    ol_gt_state_t state =
+        atomic_load_explicit(&gt->state, memory_order_acquire);
+    if (state != OL_GT_STATE_DONE && state != OL_GT_STATE_CANCELED) {
         ol_gt_cancel(gt);
-        ol_gt_join(gt);
-    }
 
-    /* Free stack if allocated. v1.3.5: guard against TLS caching. */
-    if (gt->stack_base) {
-        asm volatile("" ::: "memory");
-        if (g_thread_scheduler) {
-            ol_stack_pool_free(&g_thread_scheduler->stack_pool,
-                               gt->stack_base,
-                               gt->stack_size);
+        if (!g_thread_scheduler || g_thread_scheduler != gt->owner_scheduler) {
+            atomic_store_explicit(&g_last_error,
+                                  OL_GT_ERROR_SCHEDULER_NOT_INIT,
+                                  memory_order_relaxed);
+            return;
         }
+
+        /* A WAITING context is suspended, not actively executing. Make
+         * destroy's cancellation terminal so join cannot spin forever when
+         * no wake/driver event is forthcoming. Queue/dispatch pins still
+         * retain the descriptor and stack until their owners release them. */
+        uint_fast32_t expected =
+            atomic_load_explicit(&gt->state, memory_order_acquire);
+
+        while (expected == OL_GT_STATE_WAITING) {
+            if (atomic_compare_exchange_weak_explicit(&gt->state,
+                                                      &expected,
+                                                      OL_GT_STATE_CANCELED,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                break;
+            }
+        }
+
+        (void)ol_gt_join(gt);
     }
-
-#if OL_PLATFORM_WINDOWS
-    /* Delete fiber */
-    if (gt->fiber) {
-        DeleteFiber(gt->fiber);
-    }
-#endif
-
-    /* Free green thread structure */
-    ol_numa_free(gt, sizeof(ol_gt_t));
-
-    /* Update statistics */
+    ol_gt_release_internal(gt);
     OL_STATS_ADD(&g_global_stats.total_destroyed, 1);
 }
-
 /**
  * @brief Request cooperative cancellation of a green thread.
  *
@@ -2220,24 +2212,26 @@ int ol_gt_cancel(ol_gt_t* gt) {
     atomic_store_explicit(&gt->cancel_requested, true, memory_order_release);
     atomic_store_explicit(&gt->cancel_flag, true, memory_order_release);
 
-    /* v1.3.3 fix P2-22: also transition to CANCELED.
-     *
-     * Before this fix, ol_gt_cancel only set the cancel flags. The
-     * state transition to CANCELED happened inside ol_gt_resume when
-     * it noticed the flag. But ol_gt_join does not call ol_gt_resume
-     * - it calls ol_gt_yield, which returns immediately on the main
-     * thread (g_thread_scheduler->current == NULL). So the join loop
-     * never observed a terminal state and hung.
-     *
-     * This is what froze demos/08_coroutines: the main thread cancels
-     * a coroutine that was queued but never run (no driver is draining
-     * the queue), then joins. With CANCELED set here, join returns. */
+    /* Cancellation is a request, not proof that execution has stopped.
+     * Keep RUNNING and WAITING nonterminal so join/destroy cannot mistake
+     * a live execution context for a completed one. For threads that have
+     * not begun execution, preserve the legacy terminal-state behavior
+     * needed by join on an undriven queue. */
     {
-        ol_gt_state_t prev = atomic_exchange_explicit(
-            &gt->state, OL_GT_STATE_CANCELED, memory_order_acq_rel);
-        if (prev == OL_GT_STATE_DONE) {
-            atomic_store_explicit(
-                &gt->state, OL_GT_STATE_DONE, memory_order_release);
+        uint_fast32_t expected =
+            atomic_load_explicit(&gt->state, memory_order_acquire);
+
+        while (expected != OL_GT_STATE_DONE &&
+               expected != OL_GT_STATE_CANCELED &&
+               expected != OL_GT_STATE_RUNNING &&
+               expected != OL_GT_STATE_WAITING) {
+            if (atomic_compare_exchange_weak_explicit(&gt->state,
+                                                      &expected,
+                                                      OL_GT_STATE_CANCELED,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                break;
+            }
         }
     }
 
@@ -2580,7 +2574,7 @@ const char* ol_gt_get_build_config(void) {
 #else
              "Disabled",
 #endif
-             OL_CACHE_LINE_SIZE);
+             (size_t)OL_CACHE_LINE_SIZE);
 
     return config;
 }
@@ -2862,7 +2856,6 @@ void ol_gt_dump_thread_state(const ol_gt_t* gt) {
 
 #endif /* OL_GT_DEBUG */
 
-
 /* ==================== v1.3.4.1 Scheduler ==================== */
 
 /**
@@ -2889,16 +2882,22 @@ ol_gt_scheduler_run(void) {
     bool prev_mode = g_gt_driver_mode;
     g_gt_driver_mode = true;
 
-    g_sched_completed = 0;
+    atomic_store_explicit(&g_sched_completed, 0, memory_order_relaxed);
 
     /* need_finish: set true right before switching to a green
      * thread; consumed at the top of the next loop iteration
      * (which is where we resume after the green thread yields).
      * Volatile so the compiler cannot cache it. */
     volatile int need_finish = 0;
+    ol_gt_t* dispatch_hold = NULL;
 
     while (1) {
         ol_ctx_save(g_gt_driver_ctx);
+
+        if (dispatch_hold) {
+            ol_gt_release_internal(dispatch_hold);
+            dispatch_hold = NULL;
+        }
 
         /* Resumed here after a green thread yields. If we switched
          * in on the previous iteration, finish the sanitizer switch. */
@@ -2928,10 +2927,19 @@ ol_gt_scheduler_run(void) {
         g_gt_driver_current = cur;
         ol_gt_state_t s =
             atomic_load_explicit(&cur->state, memory_order_acquire);
-        if (s == OL_GT_STATE_READY) {
-            atomic_store_explicit(
-                &cur->state, OL_GT_STATE_RUNNING, memory_order_release);
+
+        /* Queue entries can become stale after cancellation or wake races.
+         * Dispatch only READY entries; never restore terminal/waiting
+         * contexts from the scheduler queue. */
+        if (s != OL_GT_STATE_READY) {
+            g_gt_driver_current = NULL;
+            ol_gt_release_internal(cur); /* stale queue pin */
+            continue;
         }
+
+        atomic_store_explicit(
+            &cur->state, OL_GT_STATE_RUNNING, memory_order_release);
+        dispatch_hold = cur; /* queue pin held over active context */
         g_thread_scheduler->current = cur;
 
 #if OL_HAS_ASAN_FIBER
@@ -2942,12 +2950,17 @@ ol_gt_scheduler_run(void) {
         /* Not reached on yield: control returns to ol_ctx_save above. */
     }
 
+    if (dispatch_hold) {
+        ol_gt_release_internal(dispatch_hold);
+        dispatch_hold = NULL;
+    }
+
     /* v1.3.5 fix: same reason as run_to_completion — do not write
      * g_thread_scheduler->current here. The next call sets it. */
     g_gt_driver_current = NULL;
     asm volatile("" ::: "memory");
     g_gt_driver_mode = prev_mode;
-    return (int)g_sched_completed;
+    return atomic_load_explicit(&g_sched_completed, memory_order_relaxed);
 }
 
 /**
@@ -2979,7 +2992,12 @@ void ol_gt_wake(ol_gt_t* gt) {
             (uint_fast32_t)OL_GT_STATE_READY,
             memory_order_acq_rel,
             memory_order_acquire)) {
-        ol_work_stealing_queue_push(&g_thread_scheduler->queues[gt->priority],
-                                    gt);
+        if (!ol_gt_enqueue_retained(
+                g_thread_scheduler, (int)gt->priority, gt)) {
+            atomic_store_explicit(
+                &gt->state, OL_GT_STATE_WAITING, memory_order_release);
+            atomic_store_explicit(
+                &g_last_error, OL_GT_ERROR_INTERNAL, memory_order_relaxed);
+        }
     }
 }
