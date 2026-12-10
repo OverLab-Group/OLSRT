@@ -20,7 +20,7 @@ from _common import Reporter, chdir_to_root, has_tool, run, LINK_LIBS
 INCLUDES = ["includes", "includes/code", "includes/code/streams",
             "includes/runtime"]
 
-TESTS = ["tests/test_wave1.c"]
+TESTS = ["tests/test_wave1.c", "tests/test_arena_p2.c"]
 
 def main(argv=None):
     chdir_to_root()

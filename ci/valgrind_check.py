@@ -89,7 +89,7 @@ def main(argv=None):
 
     lib_sources = sorted(str(p) for p in
                          Path("src/code/streams").glob("*.c"))
-    tests = [t for t in ["tests/test_wave1.c"] if Path(t).exists()]
+    tests = [t for t in ["tests/test_wave1.c", "tests/test_arena_p2.c"] if Path(t).exists()]
 
     r = Reporter("valgrind_check", verbose=args.verbose)
 

@@ -15,6 +15,7 @@ Each `test_*.c` file is a standalone C program. It links against
 | `test_promise.c` | promises, then/await chains |
 | `test_v133_fixes.c` | regression tests for v1.3.3 fixes |
 | `test_wave1.c` | smoke test across the wave-1 API surface |
+| `test_arena_p2.c` | arena input validation, alignment, ownership, reset, expansion, and sub-arena lifecycle |
 
 ## Gaps
 
@@ -22,7 +23,7 @@ The following modules under `src/code/streams/` do **not** yet have a
 dedicated test file. Add one per module when touching the module; a
 single-file test that exercises the public API is enough:
 
-- `ol_actor*.c` (arena, hashmap, process, serialize, actor)
+- `ol_actor*.c` (hashmap, process, serialize, actor; arena has a dedicated test in `test_arena_p2.c`)
 - `ol_async.c`, `ol_await.c`
 - `ol_coroutines.c`, `ol_green_threads.c`
 - `ol_deadlines.c`, `ol_event_loop.c`, `ol_poller.c`
