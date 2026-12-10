@@ -51,25 +51,39 @@ def test_include_check_self_contained(verbose):
 
 
 def test_doxygen_param_direction(verbose):
-    with tempfile.TemporaryDirectory() as tmp:
-        make_mock_tree(tmp)
-        (Path(tmp) / "includes/code/streams/ol_a.h").write_text(
-            "#ifndef OL_A_H\n#define OL_A_H\nint ol_a(int x);\n#endif\n")
-        (Path(tmp) / "src/code/streams/ol_a.c").write_text(textwrap.dedent(
-            """\
+    # Exercise the checker directly. Its CLI intentionally changes CWD
+    # to the repository root, so a temporary mock tree cannot be tested
+    # through run_tool().
+    sys.path.insert(0, str(CI_DIR))
+    try:
+        import doxygen_check
+
+        block = textwrap.dedent(
+            """\\
             /**
              * @brief A.
              * @param[in] x input
              * @return zero
              */
-            int ol_a(int x) { (void)x; return 0; }
-            """))
-        rc, out, err = run_tool("doxygen_check.py", tmp)
-        fails = [ln for ln in out.splitlines() if "[FAIL]" in ln]
-        ok = not fails
+            """
+        )
+
+        params = doxygen_check.param_names("int x")
+        state = doxygen_check.classify(block, params, True)
+
+        ok = params == ["x"] and state == "RICH"
+
         if not ok and verbose:
-            print(out); print(err)
+            print("params:", params)
+            print("classification:", state)
+            print("expected: params=['x'], classification='RICH'")
+
         return ok, "doxygen_check: @param[in] recognised"
+    finally:
+        try:
+            sys.path.remove(str(CI_DIR))
+        except ValueError:
+            pass
 
 
 def test_changepart_count_mismatch(verbose):
