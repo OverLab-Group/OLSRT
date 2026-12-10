@@ -27,6 +27,7 @@
 #include <time.h>
 #include <assert.h>
 #include <stdio.h>
+#include <stdatomic.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -100,10 +101,13 @@ typedef struct __attribute__((packed)) {
  */
 static struct {
     ol_serialize_callbacks_t
-        callbacks;    /**< User-provided serialization callbacks */
-    ol_mutex_t mutex; /**< Mutex for thread-safe callback access */
-    bool initialized; /**< Flag indicating if context is initialized */
+        callbacks;           /**< User-provided serialization callbacks */
+    ol_mutex_t mutex;        /**< Mutex for thread-safe callback access */
+    atomic_bool initialized; /**< Flag indicating if context is initialized */
 } g_serialize_ctx = { 0 };
+
+/* Protect first-time mutex initialization before that mutex can be locked. */
+static atomic_flag g_serialize_init_lock = ATOMIC_FLAG_INIT;
 
 /* ==================== Internal Helper Functions ==================== */
 
@@ -169,34 +173,7 @@ static uint64_t ol_serialize_timestamp_ns(void) {
  *       - Windows: CryptGenRandom from Windows CryptoAPI
  *       - Unix: /dev/urandom
  */
-static int ol_serialize_random_bytes(void* buffer, size_t size) {
-#if defined(_WIN32)
-    HCRYPTPROV hProv = 0;
-    if (!CryptAcquireContext(&hProv,
-                             NULL,
-                             NULL,
-                             PROV_RSA_FULL,
-                             CRYPT_VERIFYCONTEXT | CRYPT_SILENT)) {
-        return OL_ERROR;
-    }
 
-    BOOL success = CryptGenRandom(hProv, (DWORD)size, (BYTE*)buffer);
-    CryptReleaseContext(hProv, 0);
-
-    return success ? OL_SUCCESS : OL_ERROR;
-#else
-    /* Use /dev/urandom on Unix-like systems */
-    FILE* urandom = fopen("/dev/urandom", "rb");
-    if (!urandom) {
-        return OL_ERROR;
-    }
-
-    size_t read = fread(buffer, 1, size, urandom);
-    fclose(urandom);
-
-    return (read == size) ? OL_SUCCESS : OL_ERROR;
-#endif
-}
 
 /**
  * @brief Simple compression using RLE algorithm (demo implementation)
@@ -218,8 +195,16 @@ ol_serialize_compress_simple(const void* data, size_t size, size_t* out_size) {
 
     /* Simple RLE compression for demo - replace with LZ4 in production */
     const uint8_t* src = (const uint8_t*)data;
-    /* Allocate worst-case buffer (size + size/255 + 16 bytes overhead) */
-    uint8_t* dst = (uint8_t*)malloc(size + size / 255 + 16);
+    /*
+     * Every input byte can require up to three output bytes when encoded as
+     * an escaped singleton (values >= 0xF0). Check the multiplication before
+     * allocating this conservative worst-case capacity.
+     */
+    if (size > SIZE_MAX / 3) {
+        return NULL;
+    }
+    size_t capacity = size * 3;
+    uint8_t* dst = (uint8_t*)malloc(capacity);
 
     if (!dst) {
         return NULL;
@@ -233,8 +218,8 @@ ol_serialize_compress_simple(const void* data, size_t size, size_t* out_size) {
         size_t run_length = 1;
 
         /* Count run of identical bytes (max 255 for single-byte encoding) */
-        while (src_pos + run_length < size &&
-               src[src_pos + run_length] == value && run_length < 255) {
+        while (run_length < 255 && run_length < size - src_pos &&
+               src[src_pos + run_length] == value) {
             run_length++;
         }
 
@@ -281,10 +266,12 @@ ol_serialize_compress_simple(const void* data, size_t size, size_t* out_size) {
  */
 static void* ol_serialize_decompress_simple(const void* compressed,
                                             size_t size,
+                                            size_t max_out_size,
                                             size_t* out_size) {
-    if (!compressed || size == 0 || !out_size) {
+    if (!compressed || size == 0 || max_out_size == 0 || !out_size) {
         return NULL;
     }
+    *out_size = 0;
 
     const uint8_t* src = (const uint8_t*)compressed;
 
@@ -293,13 +280,25 @@ static void* ol_serialize_decompress_simple(const void* compressed,
     size_t src_pos = 0;
 
     while (src_pos < size) {
-        if (src[src_pos] == 0xF0 && src_pos + 2 < size) {
+        if (src[src_pos] == 0xF0) {
+            /* Marker must have both value and run-length bytes. */
+            if (size - src_pos < 3) {
+                return NULL;
+            }
+
             /* Run encoding: [0xF0][value][length] */
             uint8_t run_length = src[src_pos + 2];
+            if (run_length == 0 || decompressed_size > max_out_size ||
+                (size_t)run_length > max_out_size - decompressed_size) {
+                return NULL;
+            }
             decompressed_size += run_length;
             src_pos += 3;
         } else {
             /* Literal byte */
+            if (decompressed_size >= max_out_size) {
+                return NULL;
+            }
             decompressed_size++;
             src_pos++;
         }
@@ -316,8 +315,8 @@ static void* ol_serialize_decompress_simple(const void* compressed,
     size_t dst_pos = 0;
 
     while (src_pos < size) {
-        if (src[src_pos] == 0xF0 && src_pos + 2 < size) {
-            /* Run encoding */
+        if (src[src_pos] == 0xF0) {
+            /* First pass already validated that the marker is complete. */
             uint8_t value = src[src_pos + 1];
             uint8_t run_length = src[src_pos + 2];
 
@@ -349,31 +348,7 @@ static void* ol_serialize_decompress_simple(const void* compressed,
  *       a proper cryptographic library like OpenSSL or mbedTLS.
  *       Currently just copies data without actual encryption.
  */
-static void* ol_serialize_encrypt_aes(const void* data,
-                                      size_t size,
-                                      const uint8_t* key,
-                                      const uint8_t* iv,
-                                      size_t* out_size,
-                                      uint8_t* auth_tag) {
-    /* Note: Real AES-GCM implementation omitted for brevity */
-    /* In production, use OpenSSL, mbedTLS, or platform crypto APIs */
 
-    /* For demo purposes, just copy data (no actual encryption) */
-    void* encrypted = malloc(size);
-    if (!encrypted) {
-        return NULL;
-    }
-
-    memcpy(encrypted, data, size);
-    *out_size = size;
-
-    /* Generate dummy authentication tag for demo */
-    if (auth_tag) {
-        memset(auth_tag, 0xAA, 16);
-    }
-
-    return encrypted;
-}
 
 /**
  * @brief Decrypt AES-256-GCM encrypted data (placeholder implementation)
@@ -390,25 +365,7 @@ static void* ol_serialize_encrypt_aes(const void* data,
  *       a proper cryptographic library.
  *       Currently just copies data without actual decryption or verification.
  */
-static void* ol_serialize_decrypt_aes(const void* encrypted,
-                                      size_t size,
-                                      const uint8_t* key,
-                                      const uint8_t* iv,
-                                      const uint8_t* auth_tag,
-                                      size_t* out_size) {
-    /* Note: Real AES-GCM implementation omitted for brevity */
 
-    /* For demo purposes, just copy data (no actual decryption) */
-    void* decrypted = malloc(size);
-    if (!decrypted) {
-        return NULL;
-    }
-
-    memcpy(decrypted, encrypted, size);
-    *out_size = size;
-
-    return decrypted;
-}
 
 /**
  * @brief Initialize serialization context if not already initialized
@@ -416,14 +373,34 @@ static void* ol_serialize_decrypt_aes(const void* encrypted,
  * @note This function is called automatically before any operation
  *       that needs the global context. It's thread-safe.
  */
-static void ol_serialize_init_context(void) {
-    if (g_serialize_ctx.initialized) {
-        return;
+static bool ol_serialize_init_context(void) {
+    if (atomic_load_explicit(&g_serialize_ctx.initialized,
+                             memory_order_acquire)) {
+        return true;
     }
 
-    ol_mutex_init(&g_serialize_ctx.mutex);
-    memset(&g_serialize_ctx.callbacks, 0, sizeof(g_serialize_ctx.callbacks));
-    g_serialize_ctx.initialized = true;
+    while (atomic_flag_test_and_set_explicit(&g_serialize_init_lock,
+                                             memory_order_acquire)) {
+        /* Spin briefly while another thread initializes the context. */
+    }
+
+    if (!atomic_load_explicit(&g_serialize_ctx.initialized,
+                              memory_order_relaxed)) {
+        if (ol_mutex_init(&g_serialize_ctx.mutex) != OL_SUCCESS) {
+            atomic_flag_clear_explicit(&g_serialize_init_lock,
+                                       memory_order_release);
+            return false;
+        }
+
+        memset(
+            &g_serialize_ctx.callbacks, 0, sizeof(g_serialize_ctx.callbacks));
+        atomic_store_explicit(
+            &g_serialize_ctx.initialized, true, memory_order_release);
+    }
+
+    atomic_flag_clear_explicit(&g_serialize_init_lock, memory_order_release);
+    return atomic_load_explicit(&g_serialize_ctx.initialized,
+                                memory_order_acquire);
 }
 
 /* ==================== Public API Implementation ==================== */
@@ -455,25 +432,66 @@ ol_serialized_msg_t* ol_serialize(const void* data,
                                   uint32_t flags,
                                   ol_pid_t sender_pid,
                                   ol_pid_t receiver_pid) {
-    if (!data || size == 0) {
+    if (!data || size == 0 || size > UINT32_MAX ||
+        format < OL_SERIALIZE_BINARY || format > OL_SERIALIZE_CUSTOM) {
         return NULL;
     }
 
-    /* Initialize context if needed */
-    ol_serialize_init_context();
+    /* Encryption is intentionally unavailable until a real, authenticated
+     * cipher and caller-managed key API are implemented. The previous
+     * placeholder copied plaintext and generated a constant dummy tag. */
+    if (flags & OL_SERIALIZE_ENCRYPT) {
+        return NULL;
+    }
 
-    /* Check for custom serialization callbacks */
-    if (g_serialize_ctx.callbacks.serialize) {
-        ol_mutex_lock(&g_serialize_ctx.mutex);
-        void* custom_data =
-            g_serialize_ctx.callbacks.serialize((void*)data, &size);
-        ol_mutex_unlock(&g_serialize_ctx.mutex);
+    /* Track callback-owned memory independently from intermediate buffers. */
+    void* custom_data = NULL;
+    void (*custom_free)(void*, void*) = NULL;
+
+    /* Initialize context if needed; fail if its mutex cannot be created. */
+    if (!ol_serialize_init_context()) {
+        return NULL;
+    }
+
+    /* Snapshot callbacks under the mutex, then invoke user code unlocked.
+     * This avoids a data race with ol_serialize_set_callbacks() and prevents
+     * callback re-entry from deadlocking on the context mutex. */
+    ol_serialize_callbacks_t callbacks_snapshot;
+    ol_mutex_lock(&g_serialize_ctx.mutex);
+    callbacks_snapshot = g_serialize_ctx.callbacks;
+    ol_mutex_unlock(&g_serialize_ctx.mutex);
+
+    if (format == OL_SERIALIZE_CUSTOM) {
+        /* CUSTOM messages require a matching serializer callback. */
+        if (!callbacks_snapshot.serialize) {
+            return NULL;
+        }
+
+        size_t custom_serialized_size = 0;
+        custom_data =
+            callbacks_snapshot.serialize(data,
+                                         size,
+                                         &custom_serialized_size,
+                                         callbacks_snapshot.custom_data);
+        custom_free = callbacks_snapshot.free_serialized;
 
         if (!custom_data) {
             return NULL;
         }
 
-        /* Use custom serialized data */
+        size = custom_serialized_size;
+
+        /* Validate callback output before narrowing into the wire header. */
+        if (size == 0 || size > UINT32_MAX) {
+            if (custom_free) {
+                custom_free(custom_data, callbacks_snapshot.custom_data);
+            } else {
+                free(custom_data);
+            }
+            custom_data = NULL;
+            return NULL;
+        }
+
         data = custom_data;
         format = OL_SERIALIZE_CUSTOM;
     }
@@ -518,48 +536,39 @@ ol_serialized_msg_t* ol_serialize(const void* data,
         }
     }
 
-    /* Apply encryption if requested */
-    if (flags & OL_SERIALIZE_ENCRYPT) {
-        /* Generate random key and IV for demo */
-        uint8_t key[32] = { 0 };
-        uint8_t iv[12] = { 0 };
-
-        if (ol_serialize_random_bytes(key, sizeof(key)) == OL_SUCCESS &&
-            ol_serialize_random_bytes(iv, sizeof(iv)) == OL_SUCCESS) {
-            size_t encrypted_size = 0;
-            void* encrypted = ol_serialize_encrypt_aes(processed_data,
-                                                       processed_size,
-                                                       key,
-                                                       iv,
-                                                       &encrypted_size,
-                                                       header.auth_tag);
-
-            if (encrypted) {
-                if (processed_data != data) {
-                    free(processed_data);
-                }
-                processed_data = encrypted;
-                processed_size = encrypted_size;
-                header.encrypted_size = (uint32_t)encrypted_size;
-                /* header.iv is 16 bytes but our local iv buffer is 12.
-                 * Zero the destination first, then copy exactly as much
-                 * as the source holds. */
-                memset(header.iv, 0, sizeof(header.iv));
-                memcpy(header.iv, iv, sizeof(iv));
-            }
-        }
-    }
-
-    /* Calculate checksum for data integrity validation */
-    header.checksum = ol_serialize_crc64(processed_data, processed_size);
+    /* Calculate checksum over the logical (uncompressed) payload. The
+     * deserializer verifies after decompression, so both sides must hash the
+     * same byte sequence. */
+    header.checksum = ol_serialize_crc64(data, size);
 
     /* Allocate serialized message structure */
+    if (processed_size > SIZE_MAX - sizeof(serialize_header_t)) {
+        if (processed_data != data) {
+            free(processed_data);
+        }
+        if (custom_data) {
+            if (custom_free) {
+                custom_free(custom_data, callbacks_snapshot.custom_data);
+            } else {
+                free(custom_data);
+            }
+        }
+        return NULL;
+    }
+
     size_t total_size = sizeof(serialize_header_t) + processed_size;
     ol_serialized_msg_t* msg =
         (ol_serialized_msg_t*)malloc(sizeof(ol_serialized_msg_t));
     if (!msg) {
         if (processed_data != data) {
             free(processed_data);
+        }
+        if (custom_data) {
+            if (custom_free) {
+                custom_free(custom_data, callbacks_snapshot.custom_data);
+            } else {
+                free(custom_data);
+            }
         }
         return NULL;
     }
@@ -570,6 +579,13 @@ ol_serialized_msg_t* ol_serialize(const void* data,
         free(msg);
         if (processed_data != data) {
             free(processed_data);
+        }
+        if (custom_data) {
+            if (custom_free) {
+                custom_free(custom_data, callbacks_snapshot.custom_data);
+            } else {
+                free(custom_data);
+            }
         }
         return NULL;
     }
@@ -587,9 +603,16 @@ ol_serialized_msg_t* ol_serialize(const void* data,
     msg->sender_pid = sender_pid;
     msg->receiver_pid = receiver_pid;
 
-    /* Clean up intermediate buffers */
+    /* Release intermediate storage, then the callback-owned source buffer. */
     if (processed_data != data) {
         free(processed_data);
+    }
+    if (custom_data) {
+        if (custom_free) {
+            custom_free(custom_data, callbacks_snapshot.custom_data);
+        } else {
+            free(custom_data);
+        }
     }
 
     return msg;
@@ -607,25 +630,44 @@ ol_serialized_msg_t* ol_serialize(const void* data,
  * 
  * @details This function performs the reverse of ol_serialize():
  * 1. Header validation (magic, version)
- * 2. Decryption (if encrypted)
- * 3. Decompression (if compressed)
- * 4. Checksum validation (if validation flag set)
- * 5. Custom deserialization (if custom format)
- * 
- * @note The caller is responsible for freeing the returned data with free().
- * @warning If the message was encrypted, decryption keys must be available.
+ * 2. Decompression (if compressed)
+ * 3. Checksum validation (if validation flag set)
+ * 4. Custom deserialization (if custom format)
+ *
+ * Encrypted messages are currently rejected because authenticated encryption
+ * and caller-managed key support are not implemented.
+ *
+ * @note For OL_SERIALIZE_CUSTOM, release returned data using the matching
+ *       free_deserialized callback and custom_data. If free_deserialized
+ *       is NULL, use free(). Keep the matching callback configuration and
+ *       context alive until the returned object is released.
+ *
+ * @note For standard formats, release returned data with free().
  */
 int ol_deserialize(const ol_serialized_msg_t* msg,
                    void** out_data,
                    size_t* out_size) {
+    /* Establish deterministic outputs on every failure path. */
+    if (out_data) {
+        *out_data = NULL;
+    }
+    if (out_size) {
+        *out_size = 0;
+    }
+
+    if (!ol_serialize_init_context()) {
+        return OL_ERROR;
+    }
+
     if (!msg || !msg->data || msg->size < sizeof(serialize_header_t) ||
         !out_data || !out_size) {
         return OL_ERROR;
     }
 
     /* Parse header from serialized data */
-    const serialize_header_t* header = (const serialize_header_t*)msg->data;
-
+    serialize_header_t header_storage;
+    memcpy(&header_storage, msg->data, sizeof(header_storage));
+    const serialize_header_t* header = &header_storage;
     /* Validate magic number */
     if (header->magic != SERIALIZE_MAGIC) {
         return OL_ERROR;
@@ -636,45 +678,62 @@ int ol_deserialize(const ol_serialized_msg_t* msg,
         return OL_ERROR;
     }
 
-    /* Get pointer to data after header */
+    /* The public metadata duplicates fields in the wire header. Reject
+     * mismatches instead of trusting either copy independently. */
+    if (header->format < OL_SERIALIZE_BINARY ||
+        header->format > OL_SERIALIZE_CUSTOM ||
+        msg->format < OL_SERIALIZE_BINARY ||
+        msg->format > OL_SERIALIZE_CUSTOM || header->flags != msg->flags ||
+        header->format != (uint16_t)msg->format) {
+        return OL_ERROR;
+    }
+
+    /* This build deliberately rejects encrypted messages: the old format
+     * did not implement encryption and had no usable key-management path. */
+    if ((header->flags & OL_SERIALIZE_ENCRYPT) || header->encrypted_size != 0) {
+        return OL_ERROR;
+    }
+
+    /* Get pointer to data after header. Validate all lengths before parsing. */
     const uint8_t* data_ptr = msg->data + sizeof(serialize_header_t);
     size_t data_size = msg->size - sizeof(serialize_header_t);
+
+    if (header->data_size == 0) {
+        return OL_ERROR;
+    }
+
+    if (header->compressed_size != 0) {
+        if (!(header->flags & OL_SERIALIZE_COMPRESS) ||
+            (size_t)header->compressed_size != data_size ||
+            header->compressed_size >= header->data_size) {
+            return OL_ERROR;
+        }
+    } else if (data_size != (size_t)header->data_size) {
+        return OL_ERROR;
+    }
 
     /* Process data in reverse order of serialization */
     void* processed_data = (void*)data_ptr;
     size_t processed_size = data_size;
     void* temp_buffer = NULL;
 
-    /* Apply decryption if message was encrypted */
-    if (msg->flags & OL_SERIALIZE_ENCRYPT && header->encrypted_size > 0) {
-        /* Use dummy key for demo (production needs proper key management) */
-        uint8_t key[32] = { 0 };
-
-        size_t decrypted_size = 0;
-        void* decrypted = ol_serialize_decrypt_aes(data_ptr,
-                                                   header->encrypted_size,
-                                                   key,
-                                                   header->iv,
-                                                   header->auth_tag,
-                                                   &decrypted_size);
-
-        if (!decrypted) {
-            return OL_ERROR;
-        }
-
-        temp_buffer = decrypted;
-        processed_data = decrypted;
-        processed_size = decrypted_size;
-        data_ptr = (const uint8_t*)decrypted;
-    }
+    /*
+     * Encryption is rejected during header validation above. Keep this
+     * processing path limited to the supported compression/checksum formats.
+     */
 
     /* Apply decompression if message was compressed */
-    if (msg->flags & OL_SERIALIZE_COMPRESS && header->compressed_size > 0) {
+    if ((header->flags & OL_SERIALIZE_COMPRESS) &&
+        header->compressed_size > 0) {
         size_t decompressed_size = 0;
-        void* decompressed = ol_serialize_decompress_simple(
-            processed_data, header->compressed_size, &decompressed_size);
+        void* decompressed =
+            ol_serialize_decompress_simple(processed_data,
+                                           header->compressed_size,
+                                           (size_t)header->data_size,
+                                           &decompressed_size);
 
-        if (!decompressed) {
+        if (!decompressed || decompressed_size != (size_t)header->data_size) {
+            free(decompressed);
             if (temp_buffer) {
                 free(temp_buffer);
             }
@@ -701,23 +760,44 @@ int ol_deserialize(const ol_serialized_msg_t* msg,
     }
 
     /* Handle custom format deserialization */
-    if (msg->format == OL_SERIALIZE_CUSTOM &&
-        g_serialize_ctx.callbacks.deserialize) {
-        ol_mutex_lock(&g_serialize_ctx.mutex);
-        void* custom_data = g_serialize_ctx.callbacks.deserialize(
-            processed_data, processed_size);
-        ol_mutex_unlock(&g_serialize_ctx.mutex);
+    ol_serialize_callbacks_t callbacks_snapshot;
+    ol_mutex_lock(&g_serialize_ctx.mutex);
+    callbacks_snapshot = g_serialize_ctx.callbacks;
+    ol_mutex_unlock(&g_serialize_ctx.mutex);
+
+    if (msg->format == OL_SERIALIZE_CUSTOM) {
+        if (!callbacks_snapshot.deserialize) {
+            if (temp_buffer) {
+                free(temp_buffer);
+            }
+            return OL_ERROR;
+        }
+
+        size_t custom_output_size = 0;
+        void* custom_data =
+            callbacks_snapshot.deserialize(processed_data,
+                                           processed_size,
+                                           &custom_output_size,
+                                           callbacks_snapshot.custom_data);
 
         if (temp_buffer) {
             free(temp_buffer);
         }
 
-        if (!custom_data) {
+        if (!custom_data || custom_output_size == 0) {
+            if (custom_data) {
+                if (callbacks_snapshot.free_deserialized) {
+                    callbacks_snapshot.free_deserialized(
+                        custom_data, callbacks_snapshot.custom_data);
+                } else {
+                    free(custom_data);
+                }
+            }
             return OL_ERROR;
         }
 
         *out_data = custom_data;
-        *out_size = processed_size;
+        *out_size = custom_output_size;
         return OL_SUCCESS;
     }
 
@@ -846,26 +926,55 @@ bool ol_serialize_validate(const ol_serialized_msg_t* msg) {
         return false;
     }
 
-    const serialize_header_t* header = (const serialize_header_t*)msg->data;
+    /* Copy the wire header to aligned local storage before reading fields. */
+    serialize_header_t header;
+    memcpy(&header, msg->data, sizeof(header));
 
-    /* Basic header validation */
-    if (header->magic != SERIALIZE_MAGIC ||
-        header->version != SERIALIZE_VERSION) {
+    if (header.magic != SERIALIZE_MAGIC ||
+        header.version != SERIALIZE_VERSION ||
+        header.format < OL_SERIALIZE_BINARY ||
+        header.format > OL_SERIALIZE_CUSTOM ||
+        msg->format < OL_SERIALIZE_BINARY ||
+        msg->format > OL_SERIALIZE_CUSTOM || header.flags != msg->flags ||
+        header.format != (uint16_t)msg->format || header.data_size == 0 ||
+        (header.flags & OL_SERIALIZE_ENCRYPT) != 0 ||
+        header.encrypted_size != 0) {
         return false;
     }
 
-    /* Checksum validation if requested */
-    if (msg->flags & OL_SERIALIZE_VALIDATE) {
-        const uint8_t* data_ptr = msg->data + sizeof(serialize_header_t);
-        size_t data_size = msg->size - sizeof(serialize_header_t);
-        uint64_t calculated_checksum = ol_serialize_crc64(data_ptr, data_size);
+    const uint8_t* payload = msg->data + sizeof(serialize_header_t);
+    size_t payload_size = msg->size - sizeof(serialize_header_t);
+    const void* logical_payload = payload;
+    size_t logical_size = payload_size;
+    void* decompressed = NULL;
 
-        if (calculated_checksum != header->checksum) {
+    if (header.compressed_size != 0) {
+        if (!(header.flags & OL_SERIALIZE_COMPRESS) ||
+            (size_t)header.compressed_size != payload_size ||
+            header.compressed_size >= header.data_size) {
             return false;
         }
+
+        decompressed = ol_serialize_decompress_simple(
+            payload, payload_size, (size_t)header.data_size, &logical_size);
+        if (!decompressed || logical_size != (size_t)header.data_size) {
+            free(decompressed);
+            return false;
+        }
+        logical_payload = decompressed;
+    } else if (payload_size != (size_t)header.data_size) {
+        return false;
     }
 
-    return true;
+    bool valid = true;
+    if (header.flags & OL_SERIALIZE_VALIDATE) {
+        uint64_t calculated_checksum =
+            ol_serialize_crc64(logical_payload, logical_size);
+        valid = calculated_checksum == header.checksum;
+    }
+
+    free(decompressed);
+    return valid;
 }
 
 /**
@@ -875,10 +984,24 @@ bool ol_serialize_validate(const ol_serialized_msg_t* msg) {
  * 
  * @note Callbacks are used for OL_SERIALIZE_CUSTOM format.
  *       If callbacks is NULL, existing callbacks are cleared.
- *       This function is thread-safe.
+ *
+ * @note This function is thread-safe for updating the callback
+ *       configuration. It does not synchronize the lifetime of callback
+ *       functions, custom_data, or resources referenced by them.
+ *
+ * @note The caller must keep the previous callback configuration and its
+ *       custom_data alive until all operations using snapshots of that
+ *       configuration have completed. For custom deserialized outputs,
+ *       the matching free_deserialized callback and context must remain
+ *       valid until the caller releases those outputs.
+ *
+ * @note Replacing or clearing callbacks does not invoke custom_free.
+ *       Context lifetime management remains the caller's responsibility.
  */
 void ol_serialize_set_callbacks(const ol_serialize_callbacks_t* callbacks) {
-    ol_serialize_init_context();
+    if (!ol_serialize_init_context()) {
+        return;
+    }
 
     ol_mutex_lock(&g_serialize_ctx.mutex);
     if (callbacks) {
@@ -919,5 +1042,29 @@ void* ol_serialize_compress(const void* data, size_t size, size_t* out_size) {
 void* ol_serialize_decompress(const void* compressed,
                               size_t size,
                               size_t* out_size) {
-    return ol_serialize_decompress_simple(compressed, size, out_size);
+    if (out_size) {
+        *out_size = 0;
+    }
+
+    if (!compressed || size == 0 || !out_size) {
+        return NULL;
+    }
+
+    /*
+     * RLE expansion upper bound:
+     * A 3-byte run token can produce at most 255 bytes.
+     * Therefore the maximum expansion ratio is 85:1.
+     *
+     * Check multiplication overflow before calculating the bound.
+     */
+    size_t max_out_size;
+
+    if (size > SIZE_MAX / 85) {
+        max_out_size = SIZE_MAX;
+    } else {
+        max_out_size = size * 85;
+    }
+
+    return ol_serialize_decompress_simple(
+        compressed, size, max_out_size, out_size);
 }

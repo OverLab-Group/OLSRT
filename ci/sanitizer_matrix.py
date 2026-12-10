@@ -30,7 +30,7 @@ from _common import (Reporter, chdir_to_root, has_tool,
 INCLUDES = ["includes", "includes/code", "includes/code/streams",
             "includes/runtime"]
 
-TESTS = ["tests/test_wave1.c"]
+TESTS = ["tests/test_wave1.c", "tests/test_arena_p2.c"]
 
 CONFIGS = [
     ("asan", "-fsanitize=address -fno-omit-frame-pointer -g -O1",

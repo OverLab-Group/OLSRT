@@ -29,7 +29,6 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-/* Forward declaration from ol_actor_process.h */
 /**
  * @brief Process ID type for tracking message senders and receivers
  */
@@ -63,52 +62,128 @@ typedef enum {
 
 /**
  * @brief Serialized message structure
+ *
+ * @details Contains serialized data and metadata required for
+ * deserialization, validation, and routing.
+ */
+typedef struct {
+    uint8_t* data;
+    size_t size;
+    ol_serialize_format_t format;
+    uint32_t flags;
+    uint64_t checksum;
+    uint64_t timestamp;
+    ol_pid_t sender_pid;
+    ol_pid_t receiver_pid;
+} ol_serialized_msg_t;
+
+
+/**
+ * @brief Serialized message structure
  * 
  * @details Contains both the serialized data and metadata needed for
  * deserialization, validation, and routing.
  */
-typedef struct {
-    uint8_t* data; /**< Serialized data buffer (header + payload) */
-    size_t size;   /**< Total buffer size in bytes */
-    ol_serialize_format_t format; /**< Serialization format used */
-    uint32_t flags;               /**< Serialization flags applied */
-    uint64_t checksum;            /**< Data integrity checksum */
-    uint64_t timestamp;           /**< Serialization timestamp (nanoseconds) */
-    ol_pid_t sender_pid;          /**< Sender process ID (0 = unknown) */
-    ol_pid_t receiver_pid;        /**< Receiver process ID (0 = broadcast) */
-} ol_serialized_msg_t;
-
 /**
- * @brief Custom serialization callbacks structure
- * 
- * @details Allows users to provide custom serialization logic for
- * complex data types or proprietary formats.
+ * @brief OLSRT_CALLBACK_OWNERSHIP_CONTRACT
+ *
+ * Ownership and lifetime contract for custom serialization callbacks:
+ *
+ * - `serialize` returns a newly allocated serialized buffer. The runtime
+ *   releases it after copying the bytes into the message, using
+ *   `free_serialized` when provided; otherwise it uses `free()`. If
+ *   `free_serialized` is NULL, the returned buffer MUST be compatible with
+ *   `free()`.
+ * - `deserialize` returns the custom output object and sets `out_size`.
+ *   The caller owns that object. It must release it with
+ *   `free_deserialized` when provided; otherwise it must use `free()`.
+ *   If `free_deserialized` is NULL, the returned object MUST be compatible
+ *   with `free()`.
+ * - `custom_data` is borrowed by callbacks. The configuring caller owns it
+ *   and must keep it alive while callbacks may execute and, for custom
+ *   deserialized objects, until those objects are released by the matching
+ *   `free_deserialized` callback.
+ * - `custom_free` is not called automatically when callbacks are replaced
+ *   or cleared. Its invocation and the context it frees remain the
+ *   configuring caller's responsibility.
+ * - Callback function pointers and their associated context must remain
+ *   valid for operations that captured a callback snapshot. Replacing the
+ *   configuration does not cancel in-flight operations or invalidate
+ *   returned custom objects.
+ *
+ * These requirements are part of the public API contract.
  */
+
 typedef struct {
     /**
-     * @brief Serialize custom data
-     * 
-     * @param data Original data to serialize
-     * @param out_size Will be set to serialized data size
-     * @return void* Serialized data buffer
+     * @brief Serialize custom data.
+     *
+     * @param data Original data.
+     * @param size Original data size.
+     * @param out_size Receives serialized data size.
+     * @param custom_data User-provided callback context.
+     * @return Serialized buffer, or NULL on failure.
+     *
+     * @ownership The implementation owns the returned buffer.
+     * It is released with free_serialized when provided, otherwise free().
      */
-    void* (*serialize)(void* data, size_t* out_size);
+    void* (*serialize)(const void* data,
+                       size_t size,
+                       size_t* out_size,
+                       void* custom_data);
 
     /**
-     * @brief Deserialize custom data
-     * 
-     * @param serialized Serialized data buffer
-     * @param size Size of serialized data
-     * @return void* Deserialized data
+     * @brief Deserialize custom data.
+     *
+     * @param serialized Serialized input buffer.
+     * @param size Serialized input size.
+     * @param out_size Receives actual deserialized output size.
+     * @param custom_data User-provided callback context.
+     * @return Deserialized object, or NULL on failure.
+     *
+     * @ownership On success, ownership transfers to the caller.
+     * The caller releases it with free_deserialized when provided,
+     * otherwise free().
+     *
+     * @note Keep the matching callback configuration and custom_data alive
+     * until the returned object has been released.
      */
-    void* (*deserialize)(void* serialized, size_t size);
+    void* (*deserialize)(const void* serialized,
+                         size_t size,
+                         size_t* out_size,
+                         void* custom_data);
 
     /**
-     * @brief Free serialized data
-     * 
-     * @param serialized Serialized data to free
+     * @brief Release a serialized buffer.
+     * @param serialized Serialized buffer.
+     * @param custom_data User-provided callback context.
      */
-    void (*free_serialized)(void* serialized);
+    void (*free_serialized)(void* serialized, void* custom_data);
+
+    /**
+     * @brief Release a deserialized object.
+     * @param deserialized Deserialized object.
+     * @param custom_data User-provided callback context.
+     *
+     * @note If NULL, the caller must use free().
+     */
+    void (*free_deserialized)(void* deserialized, void* custom_data);
+
+    /**
+     * @brief User-provided callback context.
+     *
+     * @note The caller owns its lifetime and must keep it valid while
+     * callbacks or custom outputs depend on it.
+     */
+    void* custom_data;
+
+    /**
+     * @brief Optional callback to release custom_data.
+     *
+     * @note Not automatically invoked by ol_serialize_set_callbacks().
+     * Context lifetime management remains the caller's responsibility.
+     */
+    void (*custom_free)(void* custom_data);
 } ol_serialize_callbacks_t;
 
 /**
@@ -125,9 +200,11 @@ typedef struct {
  * @details The serialization process includes:
  * 1. Custom serialization (if callbacks set)
  * 2. Compression (if OL_SERIALIZE_COMPRESS flag)
- * 3. Encryption (if OL_SERIALIZE_ENCRYPT flag)
- * 4. Checksum calculation (if OL_SERIALIZE_VALIDATE flag)
- * 5. Header creation with metadata
+ * 3. Checksum calculation (if OL_SERIALIZE_VALIDATE flag)
+ * 4. Header creation with metadata
+ *
+ * @note OL_SERIALIZE_ENCRYPT is currently unsupported. Requests using this
+ * flag are rejected; no encryption is performed.
  * 
  * @note The returned message must be freed with ol_serialize_free().
  */
@@ -148,12 +225,19 @@ ol_serialized_msg_t* ol_serialize(const void* data,
  * 
  * @details The deserialization process reverses the serialization:
  * 1. Header validation (magic, version)
- * 2. Decryption (if encrypted)
- * 3. Decompression (if compressed)
- * 4. Checksum validation (if validation flag)
- * 5. Custom deserialization (if custom format)
+ * 2. Decompression (if compressed)
+ * 3. Checksum validation (if validation flag)
+ * 4. Custom deserialization (if custom format)
+ *
+ * Encrypted messages are currently rejected; authenticated encryption and
+ * caller-managed key support are not implemented.
  * 
- * @note The caller is responsible for freeing the returned data with free().
+ * @note For OL_SERIALIZE_CUSTOM, release returned data with the matching
+ *       free_deserialized callback and custom_data. If free_deserialized
+ *       is NULL, use free(). Keep the matching callback configuration and
+ *       context alive until the returned object is released.
+ *
+ * @note For standard formats, release returned data with free().
  */
 int ol_deserialize(const ol_serialized_msg_t* msg,
                    void** out_data,
@@ -216,8 +300,13 @@ bool ol_serialize_validate(const ol_serialized_msg_t* msg);
  * @param callbacks Callback functions structure (NULL to clear)
  * 
  * @note Callbacks are used for OL_SERIALIZE_CUSTOM format.
- *       Setting callbacks is thread-safe but callbacks themselves
- *       must be thread-safe if used concurrently.
+ *       Setting callbacks is thread-safe. Callback functions are invoked
+ *       without holding the internal mutex.
+ *
+ * @note The caller must keep callbacks, custom_data, and referenced
+ *       resources alive while operations using callback snapshots run.
+ *       Replacing or clearing callbacks does not invoke custom_free.
+ *       Context lifetime management is the caller's responsibility.
  */
 void ol_serialize_set_callbacks(const ol_serialize_callbacks_t* callbacks);
 

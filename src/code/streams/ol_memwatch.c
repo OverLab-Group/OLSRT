@@ -400,9 +400,14 @@ void* ol_memwatch_malloc(size_t size) {
 }
 
 void* ol_memwatch_calloc(size_t nmemb, size_t size) {
-    void* ptr = ol_memwatch_track_alloc(nmemb * size, NULL, 0);
+    if (size != 0 && nmemb > SIZE_MAX / size) {
+        return NULL;
+    }
+
+    size_t total_size = nmemb * size;
+    void* ptr = ol_memwatch_track_alloc(total_size, NULL, 0);
     if (ptr) {
-        memset(ptr, 0, nmemb * size);
+        memset(ptr, 0, total_size);
     }
     return ptr;
 }

@@ -52,9 +52,9 @@ struct ol_parallel_pool {
     ol_cond_t cv_idle; /* flush waits for idle (no work, no active workers) */
 
     /* State flags */
-    bool running;       /* accepting work */
-    bool shutting_down; /* shutdown has been requested */
-    bool joined;        /* all worker threads have been joined */
+    bool running;          /* accepting work */
+    bool shutting_down;    /* shutdown has been requested */
+    bool joined;           /* all worker threads have been joined */
     bool join_in_progress; /* one caller owns the join operation */
 
     /* Active workers currently executing a task (for flush) */

@@ -56,14 +56,16 @@ extern "C" {
 #if defined(__GNUC__) || defined(__clang__)
 #define OL_LIKELY(x) __builtin_expect(!!(x), 1)
 #define OL_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#ifndef OL_ALWAYS_INLINE
-#define OL_ALWAYS_INLINE __attribute__((always_inline)) inline
-#endif
 #define OL_NOINLINE __attribute__((noinline))
 #define OL_ALIGNED(x) __attribute__((aligned(x)))
 #define OL_PACKED __attribute__((packed))
 #define OL_COLD __attribute__((cold))
 #define OL_HOT __attribute__((hot))
+
+/* Fallback for translation units that do not include ol_common.h first. */
+#ifndef OL_ALWAYS_INLINE
+#define OL_ALWAYS_INLINE __attribute__((always_inline)) inline
+#endif
 #elif defined(_MSC_VER)
 #define OL_LIKELY(x) (x)
 #define OL_UNLIKELY(x) (x)
@@ -440,6 +442,8 @@ typedef struct ol_gt_statistics {
 
 /* Forward declarations for internal structures */
 struct ol_gt {
+    atomic_uint_fast32_t ref_count; /* public handle + queue/dispatch pins */
+    struct ol_gt_scheduler* owner_scheduler;
     /* Basic metadata (192 bytes) */
     /* The alignas(64) that used to decorate this member is
      * removed. It forced the entire struct ol_gt to require
@@ -546,6 +550,7 @@ struct ol_stack_pool {
 
 struct ol_gt_scheduler {
     /* Per-thread scheduler instance */
+    atomic_size_t live_green_threads;
 
     /* Work stealing queues per priority */
     ol_work_stealing_queue_t queues[5]; /* One per priority level */

@@ -16,6 +16,11 @@
 /history/
 *.pre_v1.3.*
 /pre_v1.3.*
+*.bak
+.bak*
+new*
+*new
+*bak*
 
 # Coverage / profiling
 *.gcda
@@ -61,3 +66,5 @@ changepart.py
 /docs/audits/
 olsrt_*.sh
 olsrt_*.py
+fix*.py
+fix*.sh
