@@ -48,7 +48,7 @@ extern "C" {
 #define OL_LIKELY(x) __builtin_expect(!!(x), 1)
 #define OL_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define OL_NOINLINE __attribute__((noinline))
-#define OL_ALWAYS_INLINE __attribute__((always_inline))
+#define OL_ALWAYS_INLINE __attribute__((always_inline)) inline
 #define OL_PRINTF_FORMAT(fmt_idx, arg_idx)                                     \
     __attribute__((format(printf, fmt_idx, arg_idx)))
 #elif defined(_MSC_VER)

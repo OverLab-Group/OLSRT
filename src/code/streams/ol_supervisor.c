@@ -403,45 +403,6 @@ static int supervisor_init_event_queue(ol_supervisor_t* supervisor) {
 /**
  * @brief Enqueue event for async processing
  */
-static int supervisor_enqueue_event(ol_supervisor_t* supervisor,
-                                    uint32_t type,
-                                    uint32_t child_id,
-                                    void* data,
-                                    size_t data_size) {
-    if (!supervisor) {
-        return OL_ERROR;
-    }
-
-    ol_mutex_lock(&supervisor->event_mutex);
-
-    /* Check if queue is full */
-    size_t next_tail =
-        (supervisor->event_queue_tail + 1) % supervisor->event_queue_capacity;
-
-    if (next_tail == supervisor->event_queue_head) {
-        /* Queue full - drop oldest event */
-        supervisor->event_queue_head = (supervisor->event_queue_head + 1) %
-                                       supervisor->event_queue_capacity;
-    }
-
-    /* Add event */
-    supervisor_event_t* event =
-        &supervisor->event_queue[supervisor->event_queue_tail];
-    event->type = type;
-    event->child_id = child_id;
-    event->timestamp = ol_monotonic_now_ns();
-    event->data = data;
-    event->data_size = data_size;
-
-    supervisor->event_queue_tail = next_tail;
-
-    /* Signal event processor */
-    ol_cond_signal(&supervisor->event_cond);
-
-    ol_mutex_unlock(&supervisor->event_mutex);
-
-    return OL_SUCCESS;
-}
 
 /**
  * @brief Process pending events
@@ -504,7 +465,7 @@ static bool supervisor_can_restart(ol_supervisor_t* supervisor) {
 
     /* Check if restart window has expired */
     if (now - supervisor->restart_window_start >
-        supervisor->config.restart_window_ms) {
+        (uint64_t)supervisor->config.restart_window_ms) {
         /* New window */
         supervisor->restart_window_start = now;
         supervisor->restart_count_in_window = 0;
@@ -1154,7 +1115,7 @@ uint32_t ol_supervisor_get_child_by_pid(ol_supervisor_t* supervisor,
 void ol_supervisor_set_max_restarts(ol_supervisor_t* supervisor,
                                     int max_restarts,
                                     int window_ms) {
-    if (!supervisor)
+    if (!supervisor || max_restarts < 0 || window_ms < 0)
         return;
 
     supervisor->config.max_restarts = max_restarts;
