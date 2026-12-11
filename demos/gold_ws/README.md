@@ -1,165 +1,143 @@
-# gold_ws — Gold Web Server
+# `gold_ws` — a server-shaped OLSRT demo
 
-A working HTTP/1.1 web server built entirely on OLSRT primitives.
+`gold_ws` is the larger HTTP/1.1 example in the OLSRT demo tree. It brings several runtime pieces together in one workload: TCP accept, request handling, actor-based dispatch, static file serving, and a FastCGI bridge to PHP-FPM.
 
-> **Gold** demos are the ones that take OLSRT past a toy. `gold_ws`
-> is the first: a real server that accepts connections, parses
-> requests, spawns an actor per request, serves static files, and
-> proxies PHP to a PHP-FPM pool.
+The name “Gold” means this demo is intended to go beyond a tiny hello-world example. It does **not** mean the server is hardened, audited, or suitable for exposing directly to the public internet. It is a learning and integration example; read its limitations before deploying it anywhere.
 
 ## What it does
 
-- Listens on `0.0.0.0:8080`.
-- Accepts TCP connections with `ol_tcp_socket_accept`.
-- For **every HTTP request** (not every connection) it spawns a
-  dedicated actor via `ol_actor_create` + `ol_actor_ask`.
-- The actor parses the request using a small hand-written HTTP/1.1
-  parser, chooses a handler, and produces a response.
-- `.php` requests are forwarded to PHP-FPM on `localhost:9000` over
-  the FastCGI protocol; the response is parsed and returned to the
-  client.
-- Static files under `public/` are served directly.
-- The connection is closed after the response (`Connection: close`).
+- Listens on `0.0.0.0:8080` by default.
+- Accepts TCP connections using `ol_tcp_socket_accept`.
+- Creates an actor for each HTTP request using `ol_actor_create` and `ol_actor_ask`.
+- Parses a subset of HTTP/1.1 using the small parser in this directory.
+- Routes requests to static-file handling or PHP-FPM.
+- Sends `.php` requests to PHP-FPM over FastCGI, by default at `127.0.0.1:9000`.
+- Serves static content from `public/`.
+- Closes the connection after the response (`Connection: close`).
 
-The intention is not to compete with nginx. It is to show that
-OLSRT can host a non-trivial server workload end to end, without
-external dependencies.
+The purpose is to demonstrate an end-to-end server-shaped workload built on OLSRT components. It is not a replacement for nginx, Apache, or a hardened application server.
 
-## Layout
+## Source layout
 
-```
+```text
 gold_ws/
-├── main.c          entry point, listener, accept loop
-├── http.h / http.c minimal HTTP/1.1 parser and response builder
-├── router.h / router.c URL routing and handler dispatch
-├── static.h / static.c static file serving from public/
-├── fpm.h / fpm.c   FastCGI client for PHP-FPM
+├── main.c                 # entry point, listener, accept loop
+├── http.h / http.c        # HTTP parser and response builder
+├── router.h / router.c    # URL routing and handler dispatch
+├── static.h / static.c    # static-file serving from public/
+├── fpm.h / fpm.c          # FastCGI client for PHP-FPM
 ├── public/
-│   ├── index.php   landing page
+│   ├── index.php          # example landing page
 │   ├── style.css
-│   └── favicon.ico (optional)
+│   └── favicon.ico        # optional asset
 ├── Makefile
 └── README.md
 ```
 
 ## Build
 
+Build OLSRT first from the repository root:
+
+```bash
+make TARGET=linux ARCH=x86_64
 ```
+
+Then build the server:
+
+```bash
 cd demos/gold_ws
 make
 ```
 
-Requires OLSRT to be built first:
+The demo Makefile links against the Linux x86_64 artifact at `../../bin/linux/x86_64/libolsrt.so`. If you built OLSRT for a different target or architecture, review the Makefile paths rather than assuming they’ll line up automatically.
 
-```
-cd ../..
-make linux
-```
+## Run it locally
 
-The `Makefile` links against `../../bin/linux/x86_64/libolsrt.so`.
+For PHP pages, PHP-FPM needs to be running. On Debian or Ubuntu, the package and service name depend on the PHP version installed:
 
-## Run
-
-Terminal 1 — start PHP-FPM:
-
-```
-# On Debian / Ubuntu:
-
+```bash
 sudo apt install php-fpm
 sudo service php8.2-fpm start
+```
 
-# The pool listens on 127.0.0.1:9000 by default.
+The default pool configuration commonly listens on `127.0.0.1:9000`; verify your actual configuration:
 
-# Verify with:
-
+```bash
 ss -tlnp | grep :9000
 ```
 
-Terminal 2 — start gold_ws:
+Start the demo:
 
-```
+```bash
 cd demos/gold_ws
 ./gold_ws
 ```
 
-Terminal 3 — try it:
+Try a few paths from another terminal:
 
-```
+```bash
 curl -i http://localhost:8080/
 curl -i http://localhost:8080/style.css
 curl -i http://localhost:8080/index.php
 curl -i http://localhost:8080/missing
 ```
 
+If PHP-FPM is not configured or running, static paths may still work while PHP paths fail. Diagnose the FastCGI connection separately from the OLSRT actor flow.
+
 ## Configuration
 
-The server reads a handful of environment variables at startup:
+The server reads these environment variables at startup:
 
 | Variable | Default | Meaning |
-|----------|---------|---------|
-| `GOLD_WS_PORT` | `8080` | Listen port |
-| `GOLD_WS_ROOT` | `public` | Static file directory |
+|---|---|---|
+| `GOLD_WS_PORT` | `8080` | TCP listen port |
+| `GOLD_WS_ROOT` | `public` | Static-file root |
 | `GOLD_WS_FPM_HOST` | `127.0.0.1` | PHP-FPM host |
 | `GOLD_WS_FPM_PORT` | `9000` | PHP-FPM port |
 | `GOLD_WS_WORKERS` | `4` | Parallel pool size for actor driver threads |
 
-## Architecture
+Check the source if you need to know how invalid values are handled. Do not assume that a variable is validated just because it appears in this table.
 
-```
-+---------------+
-|   listener    |  (main thread)
-+-------+-------+
-|
-| ol_tcp_socket_accept  →  future<client>
-|
-v
-+-------------------------------+
-|  accept loop (main thread)    |
-|  forwards client fd to        |
-|  parallel pool                |
-+---------------+---------------+
-|
-v
-+-------------------------------+
-|  worker thread                |
-|  reads request, creates an    |
-|  actor via ol_actor_create,   |
-|  sends an ask envelope with   |
-|  the request bytes            |
-+---------------+---------------+
-|
-v
-+-------------------------------+
-|  per-request actor            |
-|  - parses the request         |
-|  - dispatches on URL          |
-|  - static  →  file read       |
-|  - .php    →  FastCGI call    |
-|  - 404     →  empty response  |
-|  - replies via promise        |
-+---------------+---------------+
-|
-v
-+-------------------------------+
-|  worker sends response on     |
-|  the client fd, closes        |
-+-------------------------------+
+## Request path at a glance
+
+```text
+listener / accept loop
+        |
+        | accept client connection
+        v
+worker handles client request bytes
+        |
+        | create actor + ask envelope
+        v
+per-request actor
+  - parse HTTP request
+  - route URL
+  - static path -> file handler
+  - PHP path    -> FastCGI / PHP-FPM
+  - missing     -> 404 response
+        |
+        | promise reply
+        v
+worker writes response and closes client fd
 ```
 
-Every request gets its own actor. The actor's mailbox, private
-arena and promise reply live only for the lifetime of that request,
-then are freed. This is a clean fit for the OLSRT actor model: no
-long-lived per-connection state.
+The actor’s mailbox, request-associated arena, and reply path are scoped around the request in the intended flow. That makes the example useful for examining actor lifecycle and request dispatch. Confirm the current implementation before relying on a particular teardown guarantee under load.
 
-## Limitations
+## Current limitations
 
-- **HTTP/1.1 only.** No pipelining, no chunked transfer, no HTTP/2.
-- **`Connection: close`** on every response. Keep-alive is on the
-  v1.4 roadmap once the dataflow worker drains edge inboxes.
-- **Single-threaded FastCGI.** The PHP-FPM connection is opened per
-  request. A pooled client lands when ORoutines ship in v1.3.4.
-- **No TLS.** Termination is intended to be done by a front proxy.
+- **HTTP/1.1 subset.** No full protocol implementation; no HTTP/2 or HTTP/3.
+- **Connection close per response.** Keep-alive is not implemented in this example.
+- **No TLS.** A TLS-terminating reverse proxy would be required for HTTPS.
+- **FastCGI connection behavior is simple.** PHP-FPM is contacted per request; this is not a pooled FastCGI client.
+- **Not hardened for untrusted traffic.** Request parsing, path handling, resource limits, and error handling need a security review before deployment.
+- **Not a benchmark by itself.** Use `demos/bench/` for controlled comparisons, and keep its fairness caveats.
 
 ## License
 
-Apache-2.0. See the repository root `LICENSE`.
+See the repository root `LICENSE`. The demo’s source headers and license metadata are the authority for the exact terms.
+
+---
+
+<p align="center">
+  <a href="https://github.com/OverLab-Group/OLSRT"><img src="https://img.shields.io/badge/Made%20by-OverLab%20Group-6f42c1?style=for-the-badge" alt="Made by OverLab Group"></a>
+</p>

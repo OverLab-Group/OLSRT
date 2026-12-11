@@ -1,14 +1,10 @@
-# OLSRT vs libuv — Benchmark Results
+# OLSRT vs libuv — recorded benchmark run
 
-Run on 2026-11-09. Reproduce with:
+**Historical single-run snapshot**
 
-```
+This file records the benchmark run dated **2026-11-09**. It is useful as a baseline for investigation, not as a current performance guarantee. Each demo was run once in the recorded table. Repeat the measurements before quoting them publicly or drawing conclusions about general performance.
 
-make -C demos && make -C demos/bench && bash demos/bench/bench-run.sh > BENCHMARK.md
-
-```
-
----
+Reproduce the run using the harness and methodology described in [`README.md`](README.md). Keep the machine and tool versions with the results.
 
 ## Machine
 
@@ -23,29 +19,18 @@ make -C demos && make -C demos/bench && bash demos/bench/bench-run.sh > BENCHMAR
 | Date | 2026-11-09 |
 | OLSRT | v1.3.4 |
 
----
+## Fairness rules used for this run
 
-## Fairness rules
+1. Both sides use the same workload size; `ops_total` in raw output is the check.
+2. Both sides include the shared `bench_util.h` measurement code.
+3. `native` means libuv provides the primitive directly. `built` means the libuv side models it with pthread or other primitives.
+4. Benchmark versions of demos 06, 09, and 13 do not sleep. The educational versions under `demos/` may use delays so their behavior is easier to observe.
+5. This harness ran each demo once. Rows with meaningful variance need repeated runs (the original notes recommend hyperfine with ten runs) before a public performance claim. Timer-bound rows may be more stable, but still need environment context.
 
-1. **Same workload on both sides.** `ops_total` in each raw output
-   confirms the count.
-2. **Same measurement code.** Both sides include `bench_util.h`.
-3. **`native` vs `built`.** `native` = libuv ships the primitive.
-   `built` = libuv does not, and the mirror uses pthread.
-4. **Demos 06, 09, 13 in `demos/bench/` do NOT sleep.** The
-   educational demos in `demos/` do (so a viewer can see them
-   work). The benchmark variants run at full speed.
-5. **Single-run caveat.** `bench-run.sh` runs each demo once. Where
-   variance matters (03, 05, 08, 10, 11, 14), a hyperfine 10-run is
-   required before quoting publicly. Demos 04, 12, 15 are
-   wall-clock-bound and stable.
-
----
-
-## Results (single run each)
+## Results — one run per demo
 
 | # | Demo | libuv kind | Wall OLSRT (ms) | Wall libuv (ms) | Ratio O/L | Ops/s OLSRT | Ops/s libuv | RSS OLSRT (KB) | RSS libuv (KB) |
-|---|---|---|---|---|---|---|---|---|---|
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
 | 01 | hello_actor | built | 39.2 | 60.0 | 0.65 | 25517 | 16660 | 2096 | 1984 |
 | 02 | channel | built | 2081 | 1978 | 1.05 | 480541 | 505438 | 1976 | 1828 |
 | 03 | parallel | **native** | 1.70 | 2.79 | 0.61 | 58852 | 35827 | 1960 | 2076 |
@@ -63,87 +48,56 @@ make -C demos && make -C demos/bench && bash demos/bench/bench-run.sh > BENCHMAR
 | 15 | reactive_loop | built | 500.2 | 501.6 | **1.00** | 20 | 20 | 1896 | 1964 |
 | 16 | full_stack | built | NA | NA | — | — | — | — | — |
 
----
+## What the snapshot suggests
 
-## What the numbers say
+### Direct/native rows
 
-### Native, direct comparison
-
-| # | Ratio | Verdict |
+| # | Recorded ratio or result | Read it as |
 |---|---|---|
-| **03 parallel** | 0.61 | **OLSRT 1.6× faster** (single run; variance large, needs hyperfine) |
-| **04 timers** | 1.00 | **Parity.** Wall-clock bound. |
-| **07 HTTP** | libuv 1.81× faster | libuv wins, ~1.8× more req/s. |
-| **12 semaphores** | 1.01 | **Parity.** Both wrap the OS semaphore. |
+| 03 parallel | 0.61 | OLSRT was faster in this single run; variance needs repeated measurement |
+| 04 timers | 1.00 | Essentially wall-clock bound in this run |
+| 07 HTTP | libuv 1.81× faster | libuv handled more requests per second in this workload |
+| 12 semaphores | 1.01 | Near parity in this run |
 
-**Honest headline:** on 4 native rows: one parity (04), one near-parity (12), one contested win (03, needs hyperfine), one loss (07, 1.8×). Peer, not leader.
+The measured set is mixed: a contested win, two near-parity rows, and one loss. That is a useful baseline—not a universal ranking.
 
-### Built comparison (libuv emulated with pthread)
+### Emulated rows
 
-**OLSRT wins:** 01 hello_actor (0.65 = 1.5× faster), 14 actor_channel (0.84). Real wins: OLSRT's actor/ask/reply is faster than uv_queue_work per request.
+- OLSRT recorded lower wall time on `01_hello_actor` and `14_actor_channel`.
+- `02_channel`, `08_coroutines`, and `15_reactive_loop` were within the rough 1.3× parity band in the original interpretation.
+- `06_dataflow`, `10_reactive`, and `11_streams` were about 2–3× slower on the OLSRT side in this run.
+- `05_promise` showed a larger gap (6.51×).
+- `09_supervisor` and `13_actor_supervisor` are not clean primitive-overhead comparisons: the recorded timing was dominated by a supervisor polling interval. The original notes associated this behavior with a planned event-driven supervision change.
 
-**Parity (within 1.3×):** 02 channel, 08 coroutines, 15 reactive_loop.
+These rows need to be re-run with matching semantics and repeated samples before assigning a durable verdict.
 
-**OLSRT loses 2-3×:** 06 dataflow, 10 reactive, 11 streams. Abstraction cost.
+## v1.3.4 scheduler comparison note
 
-**OLSRT loses 6.5×:** 05 promise. Refcount + continuation tracking.
+The recorded notes compared demo 08 across two versions:
 
-**Architectural difference (not overhead):** 09 supervisor (16.1×), 13 actor_supervisor (223.5×). These measure the 100 ms supervisor poll interval, not runtime overhead. v1.3.5 moves to event-driven supervision.
+| Version | Wall time | Interpretation in the recorded run |
+|---|---:|---|
+| v1.3.3 | 114 ms | 1000 sequential function calls; no real yield |
+| v1.3.4 | 64.8 ms | 1000 cooperative context switches |
 
-### v1.3.4 scheduler impact on demo 08
+The older number was not measuring the same operation. The notes say that `ol_gt_yield` returned immediately in the earlier direct-call path, while v1.3.4 used actual context save/restore cycles. This is a methodology warning: when the implementation changes, confirm that the benchmark still measures equivalent behavior.
 
-| Version | Wall time | What it measured |
-|---|---|---|
-| v1.3.3 | 114 ms | **1000 sequential function calls** (no real yield) |
-| **v1.3.4** | **64.8 ms** | **1000 real cooperative context switches** |
+libuv’s pthread ping-pong measured 52 ms in the same recorded run. That gives a useful local comparison, but not a portable performance statement.
 
-The v1.3.3 number was *misleadingly fast*: `ol_gt_yield` returned immediately (no driver context), so the 1000 iterations ran as plain function calls. The v1.3.4 scheduler does 1000 actual `ol_ctx_save` / `ol_ctx_restore` cycles (asm, ~20-30 ns each) in 43% less total time. Both the functionality and the speed improved.
+## Sanitizer caveat recorded at the time
 
-libuv comparison: 52 ms (pthread ping-pong). OLSRT is now 1.25× slower, which is the cost of the actor/arena wrapper around the raw context switch.
+The original benchmark notes state that the real scheduler was disabled under ASan/TSan for that version because raw stack switching was not integrated with sanitizer fiber-switch hooks. The sanitizer configurations used a direct-call path instead.
 
----
+Treat this as a version-specific historical note. Before relying on it today, inspect the current scheduler code and sanitizer configuration. A benchmark compiled without sanitizers is not a substitute for sanitizer validation.
 
-## Sanitizer caveat
+## What this benchmark does—and does not—claim
 
-The v1.3.4 real scheduler is **disabled under ASan/TSan**
-(`OL_GT_USE_REAL_SCHEDULER=0`). The sanitizer builds use the
-v1.3.3 direct-call path, which does not swap `%rsp` and therefore
-does not confuse the runtimes. The same 30 test assertions run in
-both modes.
+It records a particular machine, compiler, libuv version, OLSRT version, workload, and single-run result. It does **not** establish that OLSRT is faster than libuv overall, and it does not replace a repeated, controlled benchmark study.
 
-**Why:** ASan tracks shadow memory per stack and TSan tracks thread
-identity in TLS. A raw `%rsp` swap (via `ol_ctx_restore`) is invisible
-to both: ASan thinks the current stack is the driver's, TSan thinks
-the current thread is the driver thread. The result is cascading
-false positives.
+Before publishing updated results:
 
-**v1.3.5 fix:** `__sanitizer_start_switch_fiber` /
-`__sanitizer_finish_switch_fiber` around the switch, as used by
-Boost.Context, libmill, and fcontext. Until then, sanitizer builds
-still validate actor/promise/channel/supervisor/dataflow logic; the
-real scheduler is only validated by the release-mode test suite and
-benchmark.
-
-**Benchmark measurement:** `bench-run.sh` builds without sanitizers,
-so the numbers above are from the real scheduler.
-
----
-
-## What this benchmark does and does not claim
-
-**Claims:** Reproducible. Same measurement code. Identical workload
-sizes. Native vs built labels. v1.3.4 scheduler measured in release
-mode.
-
-**Does NOT claim:** OLSRT is faster than libuv in general. On the
-four native rows, one win (03), two parities (04, 12), one loss
-(07). That is a peer, not a leader.
-
-**For Hacker News, quotable without hyperfine re-run:**
-- 04 timers: parity
-- 12 semaphores: parity
-- 07 HTTP: libuv 1.8× faster
-- 08 coroutines: 64.8 ms vs 52 ms (1.25×), 1000 real context switches
-- 09/13: 16×/224× — the supervisor poll interval, not runtime overhead
-
-Everything else needs hyperfine 10-run before public quoting.
+1. Run each pair repeatedly; use a median and include spread.
+2. Record current machine and software versions.
+3. Verify workload counts and semantic equivalence.
+4. Preserve losing rows and caveats.
+5. Update the table only with the run data, not with a preferred narrative.

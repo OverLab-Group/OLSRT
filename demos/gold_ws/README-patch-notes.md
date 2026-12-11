@@ -1,92 +1,62 @@
-# gold_ws — v1.3.2 patch notes
+# `gold_ws` FastCGI path fix — historical v1.3.2 notes
 
-This patch fixes the "**File not found**" message returned by
-PHP-FPM when browsing `http://localhost:8080/` or
-`http://localhost:8080/index.php`.
+> This page documents a specific older fix. It is useful context for the request path, but the exact code may have evolved. Confirm the current `main.c` and `router.c` before applying or relying on these notes.
 
-## Root causes
+The patch addressed PHP-FPM returning **“File not found”** for requests such as `/` and `/index.php`.
 
-1. **Relative `SCRIPT_FILENAME`.** `script_root` defaulted to the
-string `"public"`. PHP-FPM runs as its own process with its own
-working directory (usually `/`), so a `SCRIPT_FILENAME` of
-`public/index.php` was looked up as `/public/index.php` and
-never found. Every dynamic request came back with PHP-FPM's
-`File not found` body.
-2. **Directory as filename.** For `GET /`, `serve_php` built
-`script_path = script_root + "/"` = `public/` — a directory, not
-a file. PHP-FPM refuses to execute a directory and answers
-`File not found`.
-3. **Query string contamination.** The path was concatenated into
-`script_path` before the `?` was stripped, so
-`GET /index.php?foo=bar` produced
-`SCRIPT_FILENAME = public/index.php?foo=bar`. PHP-FPM found
-nothing.
+## Root causes recorded
 
-## What changed
+1. **Relative `SCRIPT_FILENAME`.** The configured script root was `"public"`. PHP-FPM runs as a separate process with its own working directory, so the relative path could resolve somewhere other than the project’s `public/` directory.
+2. **Directory path for the root request.** A request for `/` could produce a script path pointing at the `public/` directory rather than a PHP file.
+3. **Query string included in the script path.** A request like `/index.php?foo=bar` could pass the query portion as part of `SCRIPT_FILENAME`, which is not the path PHP-FPM should execute.
+
+## Changes described by the patch
 
 ### `main.c`
 
-- Added `make_abs_path()` — resolves a path with `realpath()` when
-it exists, and falls back to `getcwd() + "/" + rel` otherwise.
-- `root` and `script_root` are now absolute before being handed to
-the router. This is what makes PHP-FPM able to find the scripts.
-- A warning is printed at startup if `script_root` does not exist,
-so a misconfigured CWD is caught immediately instead of showing
-up as an opaque `File not found` from FPM.
+- Added a `make_abs_path()` helper that attempts `realpath()` and falls back to the current working directory plus the relative path.
+- Converted the static root and script root to absolute paths before passing them to the router.
+- Added a startup warning when the configured script root does not exist.
 
 ### `router.c`
 
-- `serve_php()` now strips the query string **before** building
-`script_path`.
-- `GET /` is rewritten to `/index.php` for the FPM call.
-- Docstring updated to explain the reasoning.
+- Removed the query string before constructing the script path.
+- Rewrote the `/` route to `/index.php` for the FastCGI request.
+- Updated the relevant comments to explain the path handling.
 
-## How to verify
+## Historical verification
 
-```
+The notes used this build/run flow:
+
+```bash
 cd demos/gold_ws
 make clean && make
 ./gold_ws
 ```
 
-Watch the startup banner. It should print something like:
+The startup output was expected to show an absolute script-root path. The original test paths were:
 
-```
-script root  : /home/you/olsrt/demos/gold_ws/public
-```
-
-If it prints a relative path, `realpath()` and `getcwd()` both
-failed — that is the only remaining reason for `File not found`.
-
-Then, from another terminal:
-
-```
+```bash
 curl -i http://localhost:8080/
 curl -i http://localhost:8080/index.php
-curl -i http://localhost:8080/index.php?foo=bar
+curl -i 'http://localhost:8080/index.php?foo=bar'
 curl -i http://localhost:8080/style.css
 ```
 
-All four should return real content, not `File not found`.
+All should return content rather than PHP-FPM’s `File not found` response if the same configuration issue is present and the PHP-FPM pool can read the script.
 
-## If it still fails
+## If PHP-FPM still cannot find the script
 
-Check the PHP-FPM pool configuration
-(`/etc/php/*/fpm/pool.d/www.conf`):
+Check the actual pool configuration under `/etc/php/*/fpm/pool.d/`:
 
-- `security.limit_extensions` must include `.php` (it does by
-default).
-- The user PHP-FPM runs as (usually `www-data`) must have read
-permission on `public/index.php` and execute permission on every
-parent directory.
-- `catch_workers_output = yes` in the pool config makes
-PHP-FPM log its actual error to `/var/log/php*-fpm.log`, which
-tells you exactly which path it tried to open.
+- Confirm the pool’s listen address and port match `GOLD_WS_FPM_HOST` / `GOLD_WS_FPM_PORT`.
+- Confirm the PHP-FPM user can read the script and traverse its parent directories.
+- Check the pool logs while making a request; the server-side log usually reveals the path PHP-FPM attempted to open.
 
-To check what FPM sees for a given request, run:
+The right debugging target is the path PHP-FPM receives—not just the URL visible in the browser.
 
-```
-sudo tail -f /var/log/php*-fpm.log
-```
+---
 
-while hitting `curl -i http://localhost:8080/index.php`.
+<p align="center">
+  <a href="https://github.com/OverLab-Group/OLSRT"><img src="https://img.shields.io/badge/Made%20by-OverLab%20Group-6f42c1?style=for-the-badge" alt="Made by OverLab Group"></a>
+</p>

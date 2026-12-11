@@ -1,110 +1,122 @@
-# OLSRT CI Toolsuite
+# OLSRT CI — the project’s validation toolbox
 
-Every script in this directory is a self-contained Python 3.7+ program
-that changes its working directory to the repository root before doing
-anything else. This means `python3 ci/<tool>.py` works from any
-location.
+The scripts in `ci/` are small, focused checks for the codebase. The point is to make validation repeatable and easy to inspect—not to build a black box that prints “green” while hiding what it actually ran.
 
-## Design rules
+Most scripts can be invoked directly from the repository root:
 
-1. **Standard library only.** No pip packages. A tool that needs an
-   external binary (compiler, analyzer, formatter) detects it with
-   `shutil.which()` and, if absent, records a skip. It never fails
-   simply because an optional tool is missing.
-2. **Plain text output.** CI logs are read by machines first; colors
-   are disabled unconditionally.
-3. **Meaningful exit codes.** `0` on success, `1` on any failure, `2`
-   on usage error.
-4. **Per-tool summary.** Each tool prints a short summary at the end
-   (`passed`, `failed`, `skipped`).
-5. **No side effects on failure.** A tool that changes files must
-   restore them; none of the current tools do this because none
-   modify source.
+```bash
+python3 ci/run_all.py
+python3 ci/run_all.py --keep-going
+python3 ci/run_all.py --only build_check.py,warnings_check.py
+python3 ci/run_all.py --list
+```
 
-## Tools
+`--keep-going` is especially useful while cleaning up several findings. It lets the runner continue and report more failures in one pass. Use the focused mode when iterating on one subsystem, then run the full suite before calling the work complete.
 
-### Core
+## Operating rules
 
-| Script | Purpose |
-|--------|---------|
-| `verify.py` | Build the library under ASan + UBSan and TSan, then run the full test suite in each configuration. |
-| `doxygen_check.py` | Report the Doxygen coverage of every public API. Fails on MISSING or PARTIAL. |
-| `build_check.py` | Build the shared library with the default toolchain. |
-| `warnings_check.py` | Compile with `-Wall -Wextra` and count warnings. Fails if the count exceeds the budget. |
-| `version_check.py` | Assert that every version string in the tree agrees. |
-| `run_all.py` | Run every applicable tool in order. |
+The CI tools are designed around a few practical rules:
 
-### Code quality
+1. **Keep dependencies light.** The scripts are intended to use the Python standard library. If a check relies on an external compiler or analyzer, it detects the executable at runtime.
+2. **Make skips visible.** An optional tool missing from the host should be reported as skipped, not quietly presented as passed.
+3. **Keep output readable.** Reports use plain text and a clear pass/fail/skip summary so they can be inspected in a terminal or CI log.
+4. **Use meaningful exit codes.** Success is `0`; a validation failure is `1`; usage errors are `2` where the individual script follows that convention.
+5. **Avoid source side effects.** The checks should not leave source files modified. If a future tool needs to write files, its cleanup behavior must be explicit.
+6. **Don’t over-read a green result.** A check only proves the criteria it actually tests. For example, a build pass does not prove thread safety or API lifecycle correctness.
 
-| Script | External tools |
-|--------|----------------|
+## Tool inventory
+
+This is the repository’s documented CI inventory. Optional integrations and availability may vary by host; inspect the script and its report for the exact behavior.
+
+### Core build and project integrity
+
+| Script | What it checks |
+|---|---|
+| `verify.py` | Sanitizer-oriented build and test execution |
+| `doxygen_check.py` | Public API documentation structure and coverage |
+| `build_check.py` | Shared-library build |
+| `warnings_check.py` | `-Wall -Wextra` warning count against `.warnings-budget` |
+| `version_check.py` | Version declarations agree where the checker expects them |
+| `run_all.py` | Orchestrates the applicable checks |
+
+### Code quality and analysis
+
+| Script | External tools / focus |
+|---|---|
 | `format_check.py` | `clang-format`, `uncrustify`, `astyle` |
 | `lint_check.py` | `clang-tidy`, `cppcheck`, `sparse`, `smatch`, `splint` |
-| `static_analysis.py` | `clang --analyze`, `infer`, `semgrep`, `codeql`, `pvs-studio-analyzer` |
-| `include_check.py` | `include-what-you-use` plus a header self-containment check |
-| `spelling_check.py` | `codespell`, `typos` |
-| `license_check.py` | `reuse`, `scancode-toolkit`, `licensecheck` |
-| `complexity_check.py` | `lizard`, `pmccabe` |
+| `static_analysis.py` | `clang --analyze`, Infer, Semgrep, CodeQL, PVS-Studio |
+| `include_check.py` | Header self-containment and include-what-you-use |
+| `spelling_check.py` | codespell, typos |
+| `license_check.py` | REUSE, ScanCode, licensecheck |
+| `complexity_check.py` | lizard, pmccabe |
 
-### Security
+### Security checks
 
-| Script | External tools |
-|--------|----------------|
-| `security_scan.py` | `semgrep`, `snyk`, `trivy`, `grype` |
-| `secrets_check.py` | `gitleaks`, `trufflehog` |
+| Script | External tools / focus |
+|---|---|
+| `security_scan.py` | Semgrep, Snyk, Trivy, Grype |
+| `secrets_check.py` | Gitleaks, TruffleHog |
 
-### Testing
+Security tools are only as useful as their configuration and database freshness. Review findings; don’t auto-dismiss them just because a tool is optional or noisy.
 
-| Script | External tools |
-|--------|----------------|
-| `sanitizer_matrix.py` | Per-sanitizer builds: ASan, UBSan, MSan, TSan, LSan |
-| `valgrind_check.py` | `valgrind` (memcheck, helgrind, drd, massif) |
-| `coverage_check.py` | `gcov`, `lcov`, `llvm-cov` |
-| `fuzz_check.py` | `libFuzzer`, `afl-fuzz`, `honggfuzz` |
-| `flaky_check.py` | Runs the test suite N times and reports variance |
+### Testing, dynamic analysis, and coverage
 
-### Build
+| Script | What it checks |
+|---|---|
+| `sanitizer_matrix.py` | Per-sanitizer build/run configurations (ASan, UBSan, MSan, TSan, LSan) |
+| `valgrind_check.py` | Memcheck, Helgrind, DRD, Massif when Valgrind is available |
+| `coverage_check.py` | gcov, lcov, llvm-cov integration |
+| `fuzz_check.py` | libFuzzer, AFL++, honggfuzz integration |
+| `flaky_check.py` | Repeated runs to surface nondeterministic outcomes |
 
-| Script | Purpose |
-|--------|---------|
-| `build_matrix.py` | Every available compiler × C standard × optimisation level |
-| `cmake_check.py` | `cmake` configure / build / install / uninstall round trip |
-| `install_check.py` | `DESTDIR`, prefix, pkg-config and CMake package files |
-| `header_check.py` | Self-containment of every header in `includes/` |
-| `symbol_check.py` | Exported symbol count and visibility |
-| `reproducible_check.py` | Two builds with `SOURCE_DATE_EPOCH` must produce identical bytes |
+### Build matrix, headers, and packaging
 
-### Documentation
+| Script | What it checks |
+|---|---|
+| `build_matrix.py` | Available compiler × C standard × optimization combinations |
+| `cmake_check.py` | CMake configure/build/install round trip |
+| `install_check.py` | Install prefix, DESTDIR, pkg-config/CMake package paths where available |
+| `header_check.py` | Header self-containment and include guards |
+| `symbol_check.py` | Exported symbols and visibility |
+| `reproducible_check.py` | Byte comparison of builds under controlled `SOURCE_DATE_EPOCH` |
+| `docs_build.py` | Doxygen and Sphinx build paths |
+| `changelock_check.py` | Keep a Changelog structure |
 
-| Script | Purpose |
-|--------|---------|
-| `docs_build.py` | Doxygen and Sphinx build check |
-| `changelock_check.py` | `CHANGELOG.md` follows Keep a Changelog |
+### Release and project workflow
 
-### Release
+| Script | What it checks or supports |
+|---|---|
+| `commit_check.py` | Conventional Commit shape for the configured recent commit range |
+| `olsrt_commiter.py` | Interactive commit helper |
+| `benchmark_check.py` | Benchmark harness integration when present |
 
-| Script | Purpose |
-|--------|---------|
-| `commit_check.py` | Last N commits follow Conventional Commits |
-| `olsrt_commiter.py` | Interactive standard commit helper |
-| `benchmark_check.py` | Run the benchmark harness if present |
+## Reading a report
 
-## Running everything
+When a run fails, capture the actual failing script and its command before changing code. A useful debugging loop looks like this:
 
+```bash
+python3 ci/build_check.py -v
+python3 ci/warnings_check.py -v
+python3 ci/run_all.py --keep-going
 ```
 
-python3 ci/run_all.py
-python3 ci/run_all.py --keep-going      # do not stop on first failure
-python3 ci/run_all.py --only verify.py,build_check.py
-python3 ci/run_all.py --list            # list tools, do not run
+Don’t “fix” a report by increasing a budget, disabling a check, or hiding a warning unless the change is deliberate, justified, and documented. The goal is to reduce real uncertainty in the codebase.
 
-```
+## Adding a CI tool
 
-## Adding a tool
+1. Add a focused script under `ci/`; keep its purpose narrow.
+2. Include a short module docstring describing what it checks.
+3. Use the shared helpers from `_common.py` where appropriate.
+4. Make its working-directory assumptions explicit.
+5. Report passed, failed, and skipped checks clearly.
+6. Add it to the orchestrator and this inventory when applicable.
+7. Test both the “tool available” and “tool missing” paths if it uses an optional binary.
 
-1. Drop the file in `ci/`, prefix its docstring with a one-line summary.
-2. Import `_common` and call `chdir_to_root()` first.
-3. Use the `Reporter` class for pass / fail / skip accounting.
-4. Exit with `0` or `1`.
+Look at neighboring scripts for the established patterns. Keep the new tool boring, predictable, and easy to debug.
 
-See any existing tool for the pattern.
+---
+
+<p align="center">
+  <a href="https://github.com/OverLab-Group/OLSRT"><img src="https://img.shields.io/badge/Made%20by-OverLab%20Group-6f42c1?style=for-the-badge" alt="Made by OverLab Group"></a>
+</p>

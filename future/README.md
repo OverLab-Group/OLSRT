@@ -1,41 +1,35 @@
-# `future/` — aspirational designs, NOT shipped code
+# `future/` — design sketches, not runtime features
 
-Everything under this directory is **a sketch of where OLSRT could
-go**, not a description of what OLSRT is today.
+This directory is where OLSRT ideas can be explored without pretending they’re already part of the shipped runtime.
 
-**None of this code is built, installed, linked, or exercised by
-`ci/`.** It exists to capture design intent for future work.
+**Code and headers under `future/` are not built, installed, linked, or exercised by the current `ci/` suite unless a specific integration is added.** A filename, header stub, or placeholder implementation is not evidence that a feature works.
 
-Concretely:
+## What’s represented here
 
-- `future/cli/compiler/` sketches a multi-language transpiler
-  (C, C++, Rust, Go, Java, JS, Python, Ruby, PHP, Julia, Mojo, ...).
-  Only the naming convention and one file per language exist; there
-  is no working compiler.
-- `future/network/` sketches headers for ~70 network protocols
-  (BGP, OSPF, MPLS, QUIC, WebRTC, gRPC, ...). The headers are
-  placeholders; `future/network/src/` contains empty stubs.
-- `future/utils/` sketches utilities (AI, board, GPU, security,
-  ...). None of them are implemented.
-- `future/virtualization/` sketches platform abstractions
-  (desktop, phone, IoT, server, human). None of them are
-  implemented.
-- `future/olsrt_placeholder.c` is a placeholder to keep the
-  directory tracked.
+- **`future/cli/compiler/`** — sketches a multi-language compiler/transpiler direction (C, C++, Rust, Go, Java, JavaScript, Python, Ruby, PHP, Julia, Mojo, and others). The tree captures naming and organization ideas; it is not a working compiler.
+- **`future/network/`** — sketches a broad protocol catalog, including BGP, OSPF, MPLS, QUIC, WebRTC, gRPC, and others. Many headers are placeholders; source stubs do not imply protocol support.
+- **`future/utils/`** — ideas for utilities such as AI, board, GPU, and security components. They are not implemented as shipped runtime features.
+- **`future/virtualization/`** — sketches abstractions around desktop, phone, IoT, server, and human-oriented environments. These are not implemented.
+- **`future/olsrt_placeholder.c`** — keeps the directory represented in the repository.
 
-If you are looking for the **shipped** runtime, see
-`src/code/streams/` and `includes/code/streams/`. If you are looking
-for the **shipped** networking layer, see `src/code/network/` and
-`includes/code/network/` (currently TCP and UDP).
+For the runtime that is actually part of the build, look at `src/code/streams/` and `includes/code/streams/`. For the currently implemented networking tree, inspect `src/code/network/` and `includes/code/network/`; the documented current transports are TCP and UDP.
 
-## Graduating a sketch into the real tree
+## When a sketch is ready to graduate
 
-When a sketch here graduates to a real module, it must:
+Don’t move an idea into the real tree just because its API looks tidy. It should have a concrete implementation path and evidence. At minimum:
 
-1. move to `src/code/<area>/` and `includes/code/<area>/`;
-2. get a test under `tests/`;
-3. be added to the build (`CMakeLists.txt`, `demos/Makefile`, the
-   relevant `ci/` tool);
-4. be documented in `ARCHITECTURE.md`.
+1. Move the source and public header into the matching `src/code/<area>/` and `includes/code/<area>/` locations.
+2. Define the API’s behavior, ownership, threading, and failure semantics.
+3. Add focused tests under `tests/`.
+4. Integrate it into the relevant build files and CI checks.
+5. Add a demo when it helps users understand the feature.
+6. Document the implementation and its limitations in `ARCHITECTURE.md`.
+7. Update the roadmap and changelog only after the status genuinely changes.
 
-Until then, treat `future/` as documentation, not source.
+Until that work is done, treat `future/` as design material. It is useful, but it is not a feature promise.
+
+---
+
+<p align="center">
+  <a href="https://github.com/OverLab-Group/OLSRT"><img src="https://img.shields.io/badge/Made%20by-OverLab%20Group-6f42c1?style=for-the-badge" alt="Made by OverLab Group"></a>
+</p>
