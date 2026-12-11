@@ -1,15 +1,21 @@
 # OLSRT Roadmap — Full Technical Plan
 
-> **Audience:** project maintainers, contributors, and AI agents
-> picking up work between sessions. This document is intentionally
-> exhaustive so that a fresh reader can understand the *why*, the
-> *what*, and the *how* of every planned version without external
-> context.
+> **Who this is for:** maintainers, contributors, and anyone—human or
+> agent—picking up OLSRT work after a context switch. This roadmap is
+> deliberately detailed. It should give you the reasoning, scope,
+> deliverables, risks, and acceptance criteria without making you
+> reconstruct the plan from old chat logs or scattered commits.
+ >
+> **How to read it:** shipped work, known debt, and future ideas are
+> kept separate. A roadmap item is a plan, not evidence that the code
+> already exists. Check the source tree and validation output before
+> treating a status label as a guarantee.
 
-**Last updated:** 2026-10-02
-**Current released version:** v1.3.2 (Actor Scheduler + Wave 2)
+**Last updated:** 2026-12-11
+**Repository snapshot release metadata:** v1.3.5 (see `CMakeLists.txt` and `docs/CHANGELOG.md`)
 **Current development branch:** `main`
-**Next milestone:** v1.3.3 (Dataflow Cleanup + Deferred Items)
+**Planning baseline:** the detailed v1.3.x issue plan below was drafted earlier; its milestone labels must be reconciled against the actual merged work before treating any item as the next task.
+**Current official tag convention:** use the project's established release tag format; do not infer a tag solely from the CMake `VERSION` field.
 
 ---
 
@@ -18,10 +24,10 @@
 1. [Project Vision](#1-project-vision)
 2. [Versioning Strategy](#2-versioning-strategy)
 3. [Current State](#3-current-state)
-4. [Known Issues & Technical Debt](#4-known-issues--technical-debt)
-5. [Version Plan — v1.3.x Series](#5-version-plan--v13x-series)
-6. [NWP — Non-Waiting Paradigm](#6-nwp--non-waiting-paradigm)
-7. [Version Plan — v2.0 and Beyond](#7-version-plan--v20-and-beyond)
+4. [Known Issues & Technical Debt](#4-known-issues-technical-debt)
+5. [Version Plan — v1.3.x Series](#5-version-plan-v13x-series)
+6. [NWP — Non-Waiting Paradigm](#6-nwp-non-waiting-paradigm)
+7. [Version Plan — v2.0 and Beyond](#7-version-plan-v20-and-beyond)
 8. [Infrastructure, Testing, Tooling](#8-infrastructure-testing-tooling)
 9. [Instructions for Future Agents](#9-instructions-for-future-agents)
 10. [Glossary](#10-glossary)
@@ -30,12 +36,15 @@
 
 ## 1. Project Vision
 
-OLSRT (OverLab Streams Runtime) is a **universal concurrency
-substrate** written in portable C11. The long-term goal is to power
-**any language** by exposing a stable C ABI that higher-level
-languages (PHP, Python, Rust, Go, Node.js, etc.) can bind to.
+OLSRT (**OverLab Streams Runtime**) is a concurrency/runtime
+substrate written in C. The long-range idea is to make the runtime
+primitives reusable outside this repository, with a C-facing interface
+that higher-level languages and systems could bind to.
 
-Design priorities, in order:
+That is a direction—not a claim that every language binding, ABI
+guarantee, or platform backend is already shipped.
+
+These are the project’s priorities. When they compete, use this order to guide trade-offs:
 
 1. **Correctness under sanitizers.** Every release must pass ASan,
    UBSan, TSan and LSan on Linux x86_64 and aarch64.
@@ -53,7 +62,7 @@ Design priorities, in order:
 
 ## 2. Versioning Strategy
 
-Strict Semantic Versioning 2.0.
+The intended policy is Semantic Versioning 2.0. Treat the release process and actual version declarations as the source of truth when auditing a specific tag.
 
 | Change kind | Bump | Example |
 |-------------|------|---------|
@@ -63,7 +72,7 @@ Strict Semantic Versioning 2.0.
 
 ### Release checklist
 
-Every release must pass:
+A release should not be cut on vibes. Run the checks below and record the actual result; update the counts if the CI inventory changes. Every release must pass:
 
 ```
 
@@ -92,8 +101,7 @@ Until then, `libolsrt.so` ships with `SOVERSION 1`.
 
 ### 3.1 Working subsystems
 
-All of the following are verified by `tests/test_wave1.c` and the
-`ci/` toolsuite:
+The table below is the roadmap’s historical subsystem snapshot. A green check means the original plan considered that area covered by `tests/test_wave1.c` and the `ci/` toolsuite; it is not a blanket production or thread-safety guarantee. For a fresh audit, verify the current implementation and evidence:
 
 | Subsystem | File | Status |
 |-----------|------|--------|
@@ -115,11 +123,9 @@ All of the following are verified by `tests/test_wave1.c` and the
 | **Streams** | `ol_streams.c` | ✅ |
 | **Semaphores** | `ol_semaphores.c` | ✅ |
 
-### 3.2 CI toolsuite (23 tools, all PASS)
+### 3.2 CI toolsuite (inventory from the planning snapshot)
 
-`ci/` provides a self-contained Python 3.7+ CI toolsuite. Every
-script changes its working directory to the repository root and
-detects optional external binaries at runtime. No pip packages.
+`ci/` is organized as a self-contained Python toolsuite. The inventory below reflects the plan’s snapshot; scripts, optional integrations, and pass counts can evolve. Each tool’s source and its latest report are the evidence. The scripts are intended to use the Python standard library and detect optional external binaries at runtime.
 
 **Core**
 - `verify` — build under ASan/UBSan and TSan, run the suite
@@ -203,9 +209,37 @@ Seven baseline demos plus six combined demos plus one gold server:
 | BSD | ✅ reported |
 | Windows / macOS | ❌ v2.0 (IOCP / kqueue native) |
 
+### 3.6 Current repository maintenance state — 2026-12-11
+
+The repository has moved beyond the release snapshot reflected by
+some of the older milestone notes in this roadmap. In the current
+maintenance history, the P1 runtime-hardening branch was merged into
+`main` as merge commit `8b29eb1` and pushed to the project remote.
+That work included allocator/arena lifecycle hardening, actor and
+serialization fixes, green-thread lifecycle changes, CI adjustments,
+and related cleanup.
+
+P1 is an internal audit label, not an official release name. Keep
+official release/version naming separate from internal phases.
+
+**How to use the older plan below:** preserve its detailed deliverables,
+acceptance criteria, and architectural rationale—they remain useful
+planning material. Before selecting the next item, reconcile each
+status against the current `main` source, changelog, tests, and CI
+results. Several issues listed in §4 were written against an earlier
+tree and may no longer be active. Don’t carry an old “NEXT” marker
+forward without verifying it.
+
 ---
 
 ## 4. Known Issues & Technical Debt
+
+> **Status caveat:** this section is retained as a detailed historical
+> issue register. It was written against an earlier runtime snapshot.
+> P1 hardening has since landed, so treat the severity/fix labels as
+> planning history until each item is checked against current `main`.
+> When closing or reopening an item, record the confirming commit and
+> the test evidence instead of silently rewriting the history.
 
 ### 4.1 Actor main loop is not driven by the green-thread scheduler
 
@@ -595,9 +629,11 @@ If `ci/run_all.py` reports anything other than `0 failure(s)`,
 
 ### 9.3 Where to start
 
-The next planned task is always the **highest-numbered version
-marked 🔜 NEXT** in §5. If the last done version is v1.3.3, your
-next task is v1.3.4.
+Do not blindly follow an old 🔜 marker. First compare the plan with
+`docs/CHANGELOG.md`, release notes, merged commits, and the current
+source tree. Pick the first milestone that is genuinely unfinished,
+then update this roadmap before starting. The v1.3.x sequence below
+contains historical ordering and may need reconciliation.
 
 ### 9.4 Test checklist before committing
 
@@ -643,5 +679,21 @@ script. Use `commit_paths(message, [paths])` — never blanket
 
 ---
 
-*End of ROADMAP.md — for questions, open an issue or contact
-[@OverLab-Group](https://github.com/OverLab-Group).*
+---
+
+## Roadmap maintenance notes
+
+This file is intentionally a deep planning document, not a release
+promise. Keep the details that help implementation: motivation,
+concrete deliverables, testable acceptance criteria, expected effort,
+and risk notes. When a milestone is completed, mark it with the actual
+release/commit evidence and move unresolved items forward instead of
+silently deleting them.
+
+If the plan and the code disagree, call out the mismatch plainly. Do
+not update a status to “done” because a feature name appears in a
+header or because a demo compiles. The maintainers should be able to
+trace every status back to implementation and validation.
+
+*End of ROADMAP.md. For questions or corrections, open an issue in
+[OverLab-Group/OLSRT](https://github.com/OverLab-Group/OLSRT).*

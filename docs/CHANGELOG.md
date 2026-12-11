@@ -1,5 +1,7 @@
 # Changelog
 
+This is the release-by-release record of what changed in OLSRT. Keep entries concrete: APIs added, behavior changed, bugs fixed, tooling altered, and compatibility notes that matter when upgrading. Avoid turning this file into marketing copy.
+
 All notable changes to OLSRT are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
