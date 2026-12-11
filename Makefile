@@ -1,9 +1,23 @@
-# Main Makefile for OLSRT - Cross-platform build system
+# OLSRT — OverLab Streams Runtime
+# Root make-based build.
 # Usage: make [TARGET=linux|windows|darwin|bsd] [ARCH=x86_64|i686|aarch64]
+#
+# TARGET and ARCH select the build label and platform flags. They do not
+# configure a cross-toolchain; supply the matching compiler/sysroot yourself.
 
-# Use command line or environment variables
+# Preserve command-line and environment overrides.
 TARGET ?= linux
 ARCH ?= x86_64
+
+VALID_TARGETS := linux windows darwin bsd
+VALID_ARCHES := x86_64 i686 aarch64
+
+ifeq ($(filter $(TARGET),$(VALID_TARGETS)),)
+$(error Unsupported TARGET '$(TARGET)'. Choose one of: $(VALID_TARGETS))
+endif
+ifeq ($(filter $(ARCH),$(VALID_ARCHES)),)
+$(error Unsupported ARCH '$(ARCH)'. Choose one of: $(VALID_ARCHES))
+endif
 
 # Find source files
 SRC_DIR := src/code/streams
@@ -18,45 +32,51 @@ INC := -Iincludes \
 
 # Platform-specific settings
 ifeq ($(TARGET),linux)
-    CC := gcc
+    PLATFORM_CC := gcc
     CFLAGS := -fPIC -D_LINUX -D__linux__ -O3 -Wall -Wextra
     LDFLAGS := -shared -lpthread -lrt -ldl -flto
     OUTPUT := bin/$(TARGET)/$(ARCH)/libolsrt.so
     LINK_CMD := $(CC) -shared $(CFLAGS) $(LDFLAGS) $(OBJ) -o $(OUTPUT)
     
 else ifeq ($(TARGET),windows)
-    CC := x86_64-w64-mingw32-gcc
+    PLATFORM_CC := x86_64-w64-mingw32-gcc
     CFLAGS := -D_WINDOWS -D_WIN32 -D_WIN64 -DWIN32_LEAN_AND_MEAN -O3 -Wall -Wextra
     LDFLAGS := -shared -lws2_32 -static-libgcc -s
     OUTPUT := bin/$(TARGET)/$(ARCH)/olsrt.dll
     LINK_CMD := $(CC) -shared $(CFLAGS) $(LDFLAGS) $(OBJ) -o $(OUTPUT)
     
 else ifeq ($(TARGET),darwin)
-    CC := clang
+    PLATFORM_CC := clang
     CFLAGS := -fPIC -D_APPLE -D__APPLE__ -D__MACH__ -O3 -Wall -Wextra
     LDFLAGS := -dynamiclib -s
     OUTPUT := bin/$(TARGET)/$(ARCH)/libolsrt.dylib
     LINK_CMD := $(CC) -dynamiclib $(CFLAGS) $(LDFLAGS) $(OBJ) -o $(OUTPUT)
     
 else ifeq ($(TARGET),bsd)
-    CC := clang
+    PLATFORM_CC := clang
     CFLAGS := -fPIC -D_BSD -D__FreeBSD__ -D__BSD__ -O3 -Wall -Wextra
     LDFLAGS := -shared -lpthread -s
     OUTPUT := bin/$(TARGET)/$(ARCH)/libolsrt.so
     LINK_CMD := $(CC) -shared $(CFLAGS) $(LDFLAGS) $(OBJ) -o $(OUTPUT)
 endif
 
+# GNU Make's built-in CC is usually `cc` (origin=default). Select the
+# platform compiler only when the caller did not supply CC explicitly.
+ifeq ($(origin CC),default)
+    CC := $(PLATFORM_CC)
+endif
+
 .PHONY: all linux windows darwin bsd all-platforms clean clean-all help
 
-# Default target - BUILD EVERYTHING
+# Default target: compile the stream sources and link the shared library
 all: create-dirs $(OBJ)
 	@echo "========================================"
 	@echo "Linking for $(TARGET)/$(ARCH)..."
 	@echo "Command: $(LINK_CMD)"
 	$(LINK_CMD)
 	@echo ""
-	@echo "✅ Build successful!"
-	@echo "📂 Output: $(OUTPUT)"
+	@echo "Build successful."
+	@echo "Output: $(OUTPUT)"
 	@echo "========================================"
 
 # Create necessary directories
@@ -82,25 +102,27 @@ darwin:
 bsd:
 	@$(MAKE) TARGET=bsd ARCH=x86_64
 
-# Build for all platforms
+# Attempt the platform/architecture combinations using the configured toolchains.
+# A failed combination is reported by make; this target does not claim that
+# every combination is supported on the current host.
 all-platforms:
-	@for target in linux windows darwin bsd; do \
+	@set -e; for target in linux windows darwin bsd; do \
 		for arch in x86_64 i686 aarch64; do \
 			echo "=== Building for $$target/$$arch ==="; \
 			$(MAKE) TARGET=$$target ARCH=$$arch clean; \
-			$(MAKE) TARGET=$$target ARCH=$$arch || true; \
+			$(MAKE) TARGET=$$target ARCH=$$arch; \
 			echo ""; \
 		done \
 	done
 
 # Clean current target
 clean:
-	@echo "🧹 Cleaning $(TARGET)/$(ARCH)..."
+	@echo "Cleaning $(TARGET)/$(ARCH)..."
 	@rm -rf build/$(TARGET)/$(ARCH) bin/$(TARGET)/$(ARCH)
 
 # Clean everything
 clean-all:
-	@echo "🧹 Cleaning everything..."
+	@echo "Cleaning all build and bin directories..."
 	@rm -rf build bin
 
 # Help

@@ -8,9 +8,9 @@
 cmake_minimum_required(VERSION 3.12)
 project(OLSRT 
     VERSION 1.3.5
-    DESCRIPTION "OLSRT Runtime Library"
+    DESCRIPTION "OverLab Streams Runtime — concurrency and stream runtime infrastructure"
     LANGUAGES C
-    HOMEPAGE_URL "https://github.com/username/olsrt"
+    HOMEPAGE_URL "https://github.com/OverLab-Group/OLSRT"
 )
 
 # ------------------------------------------------------------------------------
@@ -26,8 +26,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
-# Enable position independent code for shared libraries
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# Position-independent code is set on the OLSRT targets below.
 
 # Build type configuration
 if(NOT CMAKE_BUILD_TYPE)
@@ -43,23 +42,23 @@ message(STATUS "  Processor: ${CMAKE_SYSTEM_PROCESSOR}")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(PLATFORM "linux")
-    add_definitions(-D_LINUX -D__linux__)
+    set(PLATFORM_DEFINITIONS _LINUX __linux__)
     message(STATUS "  Platform: Linux")
     
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     set(PLATFORM "windows")
-    add_definitions(-D_WINDOWS -D_WIN32 -DWIN32_LEAN_AND_MEAN)
+    set(PLATFORM_DEFINITIONS _WINDOWS _WIN32 WIN32_LEAN_AND_MEAN)
     message(STATUS "  Platform: Windows")
     
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     set(PLATFORM "darwin")
-    add_definitions(-D_APPLE -D__APPLE__ -D__MACH__)
+    set(PLATFORM_DEFINITIONS _APPLE __APPLE__ __MACH__)
     set(CMAKE_MACOSX_RPATH ON)
     message(STATUS "  Platform: macOS")
     
 elseif(CMAKE_SYSTEM_NAME MATCHES "BSD")
     set(PLATFORM "bsd")
-    add_definitions(-D_BSD -D__BSD__)
+    set(PLATFORM_DEFINITIONS _BSD __BSD__)
     message(STATUS "  Platform: BSD")
     
 else()
@@ -84,8 +83,7 @@ message(STATUS "  Architecture: ${ARCH}")
 # ------------------------------------------------------------------------------
 # COMPILER FLAGS CONFIGURATION
 # ------------------------------------------------------------------------------
-# Common compiler flags
-set(COMMON_FLAGS "-O3 -Wall -Wextra")
+# Common compiler options are applied to OLSRT targets below, not globally.
 
 # Platform-specific flags
 if(PLATFORM STREQUAL "linux")
@@ -105,15 +103,14 @@ elseif(PLATFORM STREQUAL "bsd")
     set(PLATFORM_LIBS pthread)
 endif()
 
-# Set compiler flags
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${COMMON_FLAGS} ${PLATFORM_FLAGS}")
+# Compiler options are target-scoped below; leave parent-project flags untouched.
 
 # ------------------------------------------------------------------------------
 # SOURCE FILES CONFIGURATION
 # ------------------------------------------------------------------------------
 # Find all C source files
-file(GLOB_RECURSE SRC_FILES 
-    "src/code/streams/*.c"
+file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/code/streams/*.c"
 )
 
 if(NOT SRC_FILES)
@@ -125,14 +122,7 @@ message(STATUS "📁 Found ${SRC_FILES} source files")
 # ------------------------------------------------------------------------------
 # INCLUDE DIRECTORIES
 # ------------------------------------------------------------------------------
-include_directories(
-    includes
-    includes/code
-    includes/code/streams
-    includes/runtime
-)
-
-message(STATUS "📂 Include directories configured")
+message(STATUS "Include directories will be attached to the OLSRT targets")
 
 # ------------------------------------------------------------------------------
 # TARGET DEFINITION - SHARED LIBRARY
@@ -140,16 +130,39 @@ message(STATUS "📂 Include directories configured")
 # Create shared library
 add_library(olsrt SHARED ${SRC_FILES})
 
+target_include_directories(olsrt
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/includes>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/includes/code>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/includes/code/streams>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/includes/runtime>
+        $<INSTALL_INTERFACE:include/olsrt>
+)
+
+if(PLATFORM_DEFINITIONS)
+    target_compile_definitions(olsrt PRIVATE ${PLATFORM_DEFINITIONS})
+endif()
+
+if(MSVC)
+    target_compile_options(olsrt PRIVATE /W4)
+else()
+    target_compile_options(olsrt PRIVATE -Wall -Wextra)
+    if(PLATFORM_FLAGS)
+        target_compile_options(olsrt PRIVATE ${PLATFORM_FLAGS})
+    endif()
+endif()
+
 # Set target properties
 set_target_properties(olsrt PROPERTIES
     OUTPUT_NAME "olsrt"
+    POSITION_INDEPENDENT_CODE ON
     VERSION ${PROJECT_VERSION}
     SOVERSION 1
     DEBUG_POSTFIX "_d"
 )
 
 # Link platform libraries
-target_link_libraries(olsrt ${PLATFORM_LIBS})
+target_link_libraries(olsrt PRIVATE ${PLATFORM_LIBS})
 
 # Set output directory
 set_target_properties(olsrt PROPERTIES
@@ -165,11 +178,30 @@ message(STATUS "📦 Library target 'olsrt' created")
 option(BUILD_STATIC "Build static library" OFF)
 if(BUILD_STATIC)
     add_library(olsrt_static STATIC ${SRC_FILES})
+    target_include_directories(olsrt_static
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/includes>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/includes/code>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/includes/code/streams>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/includes/runtime>
+            $<INSTALL_INTERFACE:include/olsrt>
+    )
+    if(PLATFORM_DEFINITIONS)
+        target_compile_definitions(olsrt_static PRIVATE ${PLATFORM_DEFINITIONS})
+    endif()
+    if(MSVC)
+        target_compile_options(olsrt_static PRIVATE /W4)
+    else()
+        target_compile_options(olsrt_static PRIVATE -Wall -Wextra)
+        if(PLATFORM_FLAGS)
+            target_compile_options(olsrt_static PRIVATE ${PLATFORM_FLAGS})
+        endif()
+    endif()
     set_target_properties(olsrt_static PROPERTIES
         OUTPUT_NAME "olsrt"
         POSITION_INDEPENDENT_CODE ON
     )
-    target_link_libraries(olsrt_static ${PLATFORM_LIBS})
+    target_link_libraries(olsrt_static PRIVATE ${PLATFORM_LIBS})
     message(STATUS "📦 Static library target created")
 endif()
 
@@ -186,10 +218,14 @@ endif()
 # TESTING SUPPORT
 # ------------------------------------------------------------------------------
 option(BUILD_TESTS "Build test executables" OFF)
-if(BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-    enable_testing()
-    add_subdirectory(tests)
-    message(STATUS "🧪 Test configuration enabled")
+if(BUILD_TESTS)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+        enable_testing()
+        add_subdirectory(tests)
+        message(STATUS "🧪 Test configuration enabled")
+    else()
+        message(WARNING "BUILD_TESTS=ON, but tests/CMakeLists.txt is absent; CMake will not configure the test sources.")
+    endif()
 endif()
 
 # ------------------------------------------------------------------------------
@@ -201,6 +237,11 @@ install(TARGETS olsrt
     ARCHIVE DESTINATION lib
     RUNTIME DESTINATION bin
 )
+if(BUILD_STATIC)
+    install(TARGETS olsrt_static
+        ARCHIVE DESTINATION lib
+    )
+endif()
 
 # Install headers
 install(DIRECTORY includes/
@@ -215,7 +256,7 @@ install(DIRECTORY includes/
 # enabling the option would fail at configure time. The EXISTS
 # guard means the block runs only when a real configuration file
 # is present.
-option(GENERATE_PKGCONFIG "Generate pkg-config file" OFF)
+option(GENERATE_PKGCONFIG "Generate the guarded CMake package config (legacy option name)" OFF)
 if(GENERATE_PKGCONFIG AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/olsrt-config.cmake.in")
     include(CMakePackageConfigHelpers)
     configure_package_config_file(
@@ -223,15 +264,16 @@ if(GENERATE_PKGCONFIG AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/olsrt-config
         "${CMAKE_CURRENT_BINARY_DIR}/olsrt-config.cmake"
         INSTALL_DESTINATION lib/cmake/olsrt
     )
-    message(STATUS "pkg-config file generation enabled")
+    message(STATUS "CMake package config generation enabled (this does not generate a .pc file)")
 endif()
 
 # ------------------------------------------------------------------------------
 # CUSTOM TARGETS
 # ------------------------------------------------------------------------------
-# Target to build for all platforms (requires toolchains)
+# Compatibility target: this build tree is configured for one platform/toolchain.
+# A real platform matrix requires separate build directories and toolchain files.
 add_custom_target(all-platforms
-    COMMENT "Building OLSRT for all platforms..."
+    COMMENT "Building OLSRT for the currently configured platform..."
     DEPENDS olsrt
 )
 
@@ -262,8 +304,8 @@ message(STATUS "")
 message(STATUS "✅ OLSRT CMake configuration complete!")
 message(STATUS "========================================")
 message(STATUS "To build:")
-message(STATUS "  mkdir build && cd build")
-message(STATUS "  cmake ..")
+message(STATUS "  cmake -S . -B build")
+message(STATUS "  cmake --build build")
 message(STATUS "  make")
 message(STATUS "")
 message(STATUS "Build options:")
